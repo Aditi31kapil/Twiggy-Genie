@@ -1,0 +1,6 @@
+{
+  "name": "Twiggy Genie",
+  "description": "AI-powered food ordering platform over remote Streamable HTTP MCP with deterministic diet, allergen, GST, and consent guardrails across 6 Indian cities.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
