@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Clock,
   Loader2,
@@ -17,15 +18,25 @@ import {
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import type {
-  CartView,
-  ChatMessageView,
-  OrderView,
-  PreviewView,
-  SessionConstraintsView,
-  ToolTraceItem,
-  UserProfile,
+import {
+  CANONICAL_ALLERGENS,
+  type CartView,
+  type ChatMessageView,
+  type DietType,
+  type GroupOrderView,
+  type OrderView,
+  type PreviewView,
+  type SessionConstraintsView,
+  type ToolTraceItem,
+  type UserProfile,
 } from '../types.ts';
+
+function formatAllergenLabel(key: string): string {
+  return key
+    .split('_')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
 
 interface GenieWorkspaceProps {
   user: UserProfile | null;
@@ -36,6 +47,7 @@ interface GenieWorkspaceProps {
   onSessionChange: (newSessionId: string) => void;
   onCartUpdated: (cart: CartView) => void;
   onOrdersUpdated: () => void;
+  onUserUpdated: (user: UserProfile) => void;
   onRequestSignIn: () => void;
   onNotice: (message: string, tone?: 'info' | 'error') => void;
 }
@@ -163,6 +175,7 @@ export function GenieWorkspace({
   onSessionChange,
   onCartUpdated,
   onOrdersUpdated,
+  onUserUpdated,
   onRequestSignIn,
   onNotice,
 }: GenieWorkspaceProps) {
@@ -171,6 +184,11 @@ export function GenieWorkspace({
   const [streaming, setStreaming] = useState(false);
   const [statusNote, setStatusNote] = useState('');
   const [preview, setPreview] = useState<PreviewView | null>(null);
+  const [groupPreview, setGroupPreview] = useState<GroupOrderView | null>(null);
+  const [openGroups, setOpenGroups] = useState<GroupOrderView[]>([]);
+  const [groupBusyKey, setGroupBusyKey] = useState<string | null>(null);
+  const [groupConfirmBusy, setGroupConfirmBusy] = useState(false);
+  const [groupHighValueAck, setGroupHighValueAck] = useState(false);
   const [constraints, setConstraints] = useState<SessionConstraintsView | null>(null);
   const [traceOpen, setTraceOpen] = useState(false);
   const [debugScores, setDebugScores] = useState(false);
@@ -181,9 +199,67 @@ export function GenieWorkspace({
   const [showCancelledHistory, setShowCancelledHistory] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [prefSaving, setPrefSaving] = useState(false);
+  const [allergenMenuOpen, setAllergenMenuOpen] = useState(false);
+  const allergenDropdownRef = useRef<HTMLDivElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+
+  useEffect(() => {
+    function handleOutside(e: MouseEvent) {
+      if (
+        allergenDropdownRef.current &&
+        !allergenDropdownRef.current.contains(e.target as Node)
+      ) {
+        setAllergenMenuOpen(false);
+      }
+    }
+    if (allergenMenuOpen) {
+      document.addEventListener('mousedown', handleOutside);
+    }
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [allergenMenuOpen]);
+
+  async function updateUserPreferences(patch: { diet?: DietType; allergens?: string[] }) {
+    if (!user) {
+      onRequestSignIn();
+      return;
+    }
+    setPrefSaving(true);
+    try {
+      const res = await authFetch('/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onNotice(data?.error?.message ?? 'Could not update your preferences.', 'error');
+        return;
+      }
+      onUserUpdated(data.user as UserProfile);
+      const nextDiet = (data.user as UserProfile).diet;
+      const nextAllergens = (data.user as UserProfile).allergens;
+      onNotice(
+        `Updated your diet (${nextDiet})${
+          nextAllergens.length > 0 ? ` · excluding ${nextAllergens.map(formatAllergenLabel).join(', ')}` : ' · all listed allergens included'
+        }.`
+      );
+    } catch {
+      onNotice('Could not reach server to save preferences.', 'error');
+    } finally {
+      setPrefSaving(false);
+    }
+  }
+
+  function handleToggleUserAllergen(allergen: string) {
+    if (!user || prefSaving) return;
+    const current = (user.allergens ?? []).map((a) => a.toLowerCase());
+    const next = current.includes(allergen)
+      ? current.filter((a) => a !== allergen)
+      : [...current, allergen];
+    void updateUserPreferences({ allergens: next });
+  }
 
   useEffect(() => {
     return () => {
@@ -199,7 +275,7 @@ export function GenieWorkspace({
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
-  }, [messages, preview, streaming]);
+  }, [messages, preview, groupPreview, streaming]);
 
   useEffect(() => {
     if (!user || !sessionId) return;
@@ -226,6 +302,27 @@ export function GenieWorkspace({
       active = false;
     };
   }, [user?.id, sessionId]);
+
+  useEffect(() => {
+    if (!user) {
+      setOpenGroups([]);
+      return;
+    }
+    let active = true;
+    authFetch('/api/group-orders')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        const list = ((data.groupOrders ?? []) as GroupOrderView[]).filter(
+          (g) => g.status === 'OPEN'
+        );
+        setOpenGroups(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
 
   // Keep preview invalidation strictly in sync with cart hash & GST rate changes
   const previewState = useMemo(() => {
@@ -313,6 +410,14 @@ export function GenieWorkspace({
             );
           } else if (eventName === 'preview') {
             setPreview(payload.preview ?? null);
+          } else if (eventName === 'group_preview') {
+            setGroupPreview((payload.groupOrder as GroupOrderView | null) ?? null);
+            setGroupHighValueAck(false);
+          } else if (eventName === 'group_order' && Array.isArray(payload.groupOrders)) {
+            const list = (payload.groupOrders as GroupOrderView[]).filter(
+              (g) => g.status === 'OPEN'
+            );
+            setOpenGroups(list);
           } else if (eventName === 'cart' && payload.cart) {
             onCartUpdated(payload.cart as CartView);
           } else if (eventName === 'order') {
@@ -346,12 +451,22 @@ export function GenieWorkspace({
     } finally {
       setStreaming(false);
       setStatusNote('');
-      // Always resync cart with PostgreSQL so Live Cart matches MCP mutations
+      // Always resync cart and open group orders with PostgreSQL after each chat turn
       if (user) {
         authFetch('/api/cart')
           .then((r) => (r.ok ? r.json() : null))
           .then((fresh) => {
             if (fresh) onCartUpdated(fresh as CartView);
+          })
+          .catch(() => {});
+        authFetch('/api/group-orders')
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data) {
+              setOpenGroups(
+                ((data.groupOrders ?? []) as GroupOrderView[]).filter((g) => g.status === 'OPEN')
+              );
+            }
           })
           .catch(() => {});
       }
@@ -454,6 +569,105 @@ export function GenieWorkspace({
       onNotice('Order confirmation failed.', 'error');
     } finally {
       setConfirmBusy(false);
+    }
+  }
+
+  async function handleConfirmGroupOrder() {
+    if (!groupPreview || !user) return;
+    setGroupConfirmBusy(true);
+    try {
+      const res = await authFetch(
+        `/api/group-orders/${encodeURIComponent(groupPreview.id)}/place`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ highValueAck: groupHighValueAck }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        if (res.status === 409 && data?.error?.code === 'HIGH_VALUE_CONFIRM_REQUIRED') {
+          setGroupHighValueAck(true);
+          onNotice(data.error.message);
+          return;
+        }
+        onNotice(data?.error?.message ?? 'Could not place group order.', 'error');
+        return;
+      }
+      const orderIds: string[] = Array.isArray(data.orderIds)
+        ? data.orderIds
+        : data.orderId
+          ? [String(data.orderId)]
+          : [];
+      setGroupPreview(null);
+      setGroupHighValueAck(false);
+      setOpenGroups((prev) => prev.filter((g) => g.id !== groupPreview.id));
+      onOrdersUpdated();
+      setRightTab('track');
+      const idLabel = orderIds.join(', ');
+      onNotice(`Group order placed (${idLabel}) for ${data.formatted?.grandTotal ?? ''}.`);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `grp_placed_${Date.now()}`,
+          role: 'assistant',
+          content: `Group order ${groupPreview.id} is placed across ${data.restaurantCount ?? orderIds.length} restaurant${(data.restaurantCount ?? orderIds.length) === 1 ? '' : 's'} (${idLabel}) for ${data.formatted?.grandTotal ?? ''} incl. ${data.gstRate ?? gstRate}% GST. Track each delivery live in the Track tab.`,
+          orderId: orderIds[0] ?? null,
+          toolTrace: [],
+        },
+      ]);
+    } catch {
+      onNotice('Group order confirmation failed.', 'error');
+    } finally {
+      setGroupConfirmBusy(false);
+    }
+  }
+
+  async function handleGroupItemStep(
+    groupOrderId: string,
+    guestId: number,
+    dishId: string,
+    newQty: number
+  ) {
+    const key = `${groupOrderId}:${guestId}:${dishId}`;
+    setGroupBusyKey(key);
+    try {
+      const res = await authFetch(
+        `/api/group-orders/${encodeURIComponent(groupOrderId)}/items`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ guestId, dishId, quantity: Math.max(0, newQty), mode: 'set' }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        onNotice(data?.error?.message ?? 'Could not update group order item.', 'error');
+        return;
+      }
+      const updated = data as GroupOrderView;
+      setOpenGroups((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+      setGroupPreview((prev) => (prev && prev.id === updated.id ? updated : prev));
+    } catch {
+      onNotice('Could not update group order item.', 'error');
+    } finally {
+      setGroupBusyKey(null);
+    }
+  }
+
+  async function handleCancelOpenGroup(groupOrderId: string) {
+    try {
+      const res = await authFetch(`/api/group-orders/${encodeURIComponent(groupOrderId)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        onNotice(data?.error?.message ?? 'Could not cancel group order.', 'error');
+        return;
+      }
+      setOpenGroups((prev) => prev.filter((g) => g.id !== groupOrderId));
+      setGroupPreview((prev) => (prev && prev.id === groupOrderId ? null : prev));
+      onNotice('Group order cancelled.');
+    } catch {
+      onNotice('Could not cancel group order.', 'error');
     }
   }
 
@@ -667,6 +881,8 @@ export function GenieWorkspace({
     setMessages([]);
     setAllTrace([]);
     setPreview(null);
+    setGroupPreview(null);
+    setGroupHighValueAck(false);
     setConstraints(null);
     onSessionChange(freshId);
   }
@@ -680,11 +896,11 @@ export function GenieWorkspace({
             <h1 className="text-lg font-medium text-[#171614]">Order with Genie</h1>
             <p className="text-xs text-[#5C5852]">
               {user
-                ? `${user.city} · ${user.diet}${user.allergens.length ? ` · No ${user.allergens.join(', ')}` : ''} · Budget ₹${user.defaultBudget} (${user.budgetIncludesGst === false ? 'excl. GST' : 'incl. GST'}) · GST ${gstRate}%`
+                ? `${user.city} · Budget ₹${user.defaultBudget} (${user.budgetIncludesGst === false ? 'excl. GST' : 'incl. GST'}) · GST ${gstRate}%`
                 : 'Sign in with Google to order over remote MCP'}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {messages.length > 0 && (
               <button
                 type="button"
@@ -710,6 +926,99 @@ export function GenieWorkspace({
             </button>
           </div>
         </div>
+
+        {/* Inline Diet & Allergens Controls (directly where you explore & order with Genie) */}
+        {user && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E2DC] bg-[#FAF9F6] px-5 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-[#5C5852]">
+                Your filters
+              </span>
+              <select
+                value={user.diet}
+                disabled={prefSaving || streaming}
+                onChange={(e) => void updateUserPreferences({ diet: e.target.value as DietType })}
+                aria-label="Your diet filter"
+                className="rounded-lg border border-[#E5E2DC] bg-white px-2.5 py-1 text-xs font-medium text-[#171614] outline-none focus:border-[#0F5132] disabled:opacity-60"
+              >
+                <option value="veg">Veg only</option>
+                <option value="jain">Jain</option>
+                <option value="eggetarian">Eggetarian</option>
+                <option value="nonveg">Non-Veg (all)</option>
+              </select>
+
+              <div ref={allergenDropdownRef} className="relative">
+                <button
+                  type="button"
+                  disabled={prefSaving || streaming}
+                  onClick={() => setAllergenMenuOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition disabled:opacity-60 ${
+                    (user.allergens?.length ?? 0) > 0
+                      ? 'border-[#0F5132] bg-[#F0F7F3] text-[#0F5132]'
+                      : 'border-[#E5E2DC] bg-white text-[#171614] hover:bg-[#F8F7F4]'
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>
+                    {(user.allergens?.length ?? 0) > 0
+                      ? `Exclude: ${user.allergens.map(formatAllergenLabel).join(', ')}`
+                      : 'Allergens: none excluded'}
+                  </span>
+                  <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+                </button>
+
+                {allergenMenuOpen && (
+                  <div className="absolute left-0 z-30 mt-2 w-64 rounded-xl border border-[#E5E2DC] bg-white p-3 shadow-lg">
+                    <div className="mb-2 flex items-center justify-between border-b border-[#E5E2DC] pb-2">
+                      <span className="text-xs font-medium uppercase tracking-wider text-[#5C5852]">
+                        Exclude allergens
+                      </span>
+                      {(user.allergens?.length ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          disabled={prefSaving}
+                          onClick={() => void updateUserPreferences({ allergens: [] })}
+                          className="text-xs font-medium text-[#B91C1C] hover:underline"
+                        >
+                          Include all
+                        </button>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      {CANONICAL_ALLERGENS.map((allergen) => {
+                        const checked = (user.allergens ?? [])
+                          .map((a) => a.toLowerCase())
+                          .includes(allergen);
+                        return (
+                          <label
+                            key={allergen}
+                            className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm text-[#171614] hover:bg-[#F8F7F4]"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={prefSaving}
+                              onChange={() => handleToggleUserAllergen(allergen)}
+                              className="h-4 w-4 rounded accent-[#0F5132]"
+                            />
+                            <span>{formatAllergenLabel(allergen)}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <p className="mt-2 border-t border-[#E5E2DC] pt-2 text-[11px] leading-snug text-[#5C5852]">
+                      Updates your saved profile filter right here. Group order guests keep their
+                      own diet &amp; allergies.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+            <span className="text-[11px] text-[#5C5852]">
+              {prefSaving ? 'Saving…' : 'Group guests use their own diet & allergies'}
+            </span>
+          </div>
+        )}
 
         {activeConstraintLabels.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E2DC] bg-[#F8F7F4] px-5 py-2 text-xs text-[#5C5852]">
@@ -929,6 +1238,136 @@ export function GenieWorkspace({
             </div>
           )}
 
+          {/* Inline Multi-Restaurant Group Order Preview Card */}
+          {groupPreview && groupPreview.status === 'OPEN' && (
+            <div className="rounded-xl border border-[#0F5132]/40 bg-[#F8F7F4] p-5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium uppercase tracking-wider text-[#0F5132]">
+                    Group Order Preview · {groupPreview.name}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] text-[#5C5852] tabular-nums">
+                    {groupPreview.id} · {groupPreview.restaurantCount} restaurant
+                    {groupPreview.restaurantCount === 1 ? '' : 's'} · Max ETA{' '}
+                    {groupPreview.etaMinutes} min
+                  </div>
+                </div>
+                <ShieldCheck className="h-5 w-5 text-[#0F5132]" />
+              </div>
+
+              <div className="mt-4 space-y-3">
+                {(groupPreview.restaurantGroups ?? []).map((rg) => (
+                  <div
+                    key={rg.restaurantId}
+                    className="rounded-lg border border-[#E5E2DC] bg-white p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#171614]">
+                      <span>{rg.restaurantName}</span>
+                      <span className="font-mono text-[#5C5852] tabular-nums">
+                        ETA ~{rg.etaMinutes} min
+                      </span>
+                    </div>
+                    <div className="mt-2 divide-y divide-[#E5E2DC]">
+                      {rg.items.map((item) => (
+                        <div
+                          key={`${item.guestId}_${item.dishId}`}
+                          className="flex items-start justify-between gap-3 py-1.5 text-xs"
+                        >
+                          <div>
+                            <div className="font-medium text-[#171614]">
+                              {item.quantity} × {item.name}{' '}
+                              <span className="font-normal text-[#5C5852]">({item.guestName})</span>
+                            </div>
+                            <div className="text-[11px] text-[#5C5852]">
+                              {item.listedAllergens.length > 0
+                                ? `Listed allergens: ${item.listedAllergens.join(', ')}`
+                                : 'No allergens listed (cross-contact not covered)'}
+                            </div>
+                            {item.conflictReason && (
+                              <div className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-[#B91C1C]">
+                                <AlertTriangle className="h-3 w-3 shrink-0" />
+                                {item.conflictReason}
+                              </div>
+                            )}
+                          </div>
+                          <span className="font-mono tabular-nums text-[#171614]">
+                            ₹{item.lineTotalInr}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="mt-2 flex justify-between border-t border-[#E5E2DC] pt-1.5 font-mono text-[11px] text-[#5C5852] tabular-nums">
+                      <span>Subtotal {rg.formatted.subtotal} · GST {rg.formatted.gst}</span>
+                      <span className="font-medium text-[#171614]">{rg.formatted.grandTotal}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-3 space-y-1 text-sm">
+                <div className="flex justify-between text-[#5C5852]">
+                  <span>Combined Subtotal</span>
+                  <span className="font-mono tabular-nums">{groupPreview.formatted.subtotal}</span>
+                </div>
+                <div className="flex justify-between text-[#5C5852]">
+                  <span>Combined GST ({groupPreview.gstRate}%)</span>
+                  <span className="font-mono tabular-nums">{groupPreview.formatted.gst}</span>
+                </div>
+                <div className="flex justify-between border-t border-[#E5E2DC] pt-1.5 font-medium text-[#171614]">
+                  <span>Combined Grand Total</span>
+                  <span className="font-mono tabular-nums">{groupPreview.formatted.grandTotal}</span>
+                </div>
+              </div>
+
+              {groupPreview.restaurantCount > 1 && (
+                <p className="mt-2 text-xs text-[#5C5852]">
+                  Confirming creates {groupPreview.restaurantCount} tracked orders (one per
+                  restaurant) so each delivery can be tracked or cancelled separately.
+                </p>
+              )}
+
+              {groupPreview.requiresHighValueConfirm && (
+                <div className="mt-3 flex items-start gap-2 rounded-lg bg-[#FFFBEB] p-3 text-xs text-[#92400E]">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" />
+                  <span>
+                    {groupHighValueAck
+                      ? `Second confirmation required: combined total exceeds ₹${groupPreview.highValueThresholdInr.toLocaleString('en-IN')}. Click Confirm Again to place.`
+                      : `Combined grand total exceeds ₹${groupPreview.highValueThresholdInr.toLocaleString('en-IN')} and requires a second explicit confirmation.`}
+                  </span>
+                </div>
+              )}
+
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled={
+                    groupConfirmBusy ||
+                    groupPreview.items.length === 0 ||
+                    groupPreview.hasConflicts
+                  }
+                  onClick={handleConfirmGroupOrder}
+                  className="rounded-lg bg-[#0F5132] px-4 py-2 text-sm font-medium text-white transition hover:bg-[#0B3D25] disabled:cursor-not-allowed disabled:bg-[#D6D2CA] disabled:text-[#5C5852]"
+                >
+                  {groupConfirmBusy
+                    ? 'Placing…'
+                    : groupHighValueAck
+                      ? 'Confirm Again & Place Group Order'
+                      : 'Confirm Group Order'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGroupPreview(null);
+                    setGroupHighValueAck(false);
+                  }}
+                  className="rounded-lg border border-[#E5E2DC] bg-white px-4 py-2 text-sm text-[#5C5852] hover:bg-[#F1EFEA]"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Order tracking now lives in the right-rail Track tab so cancelled orders never linger in chat */}
 
           {statusNote && (
@@ -1008,7 +1447,13 @@ export function GenieWorkspace({
                   : 'text-[#5C5852] hover:bg-[#F8F7F4] hover:text-[#171614]'
               }`}
             >
-              Live Cart{cart && cart.items.length > 0 ? ` (${cart.items.length})` : ''}
+              Live Cart
+              {(() => {
+                const count =
+                  (cart?.items.length ?? 0) +
+                  openGroups.reduce((s, g) => s + g.items.length, 0);
+                return count > 0 ? ` (${count})` : '';
+              })()}
             </button>
             <button
               type="button"
@@ -1048,10 +1493,12 @@ export function GenieWorkspace({
                 </div>
               )}
 
-              {!cart || cart.items.length === 0 ? (
+              {(!cart || cart.items.length === 0) &&
+              openGroups.filter((g) => g.items.length > 0).length === 0 ? (
                 <div className="py-5 space-y-4">
                   <p className="text-sm text-[#5C5852]">
-                    Your cart is empty. One restaurant per cart — add from Genie or Explore.
+                    Your cart is empty. Add from Genie or Explore — multi-restaurant Group Orders
+                    appear right here too.
                   </p>
                   {suggestedReorders.length > 0 && (
                     <div className="space-y-2 border-t border-[#E5E2DC] pt-3">
@@ -1074,91 +1521,232 @@ export function GenieWorkspace({
                 </div>
               ) : (
                 <div className="mt-2 space-y-4">
-                  <div className="divide-y divide-[#E5E2DC]">
-                    {cart.items.map((item) => (
-                      <div key={item.dishId} className="flex items-start justify-between gap-3 py-3">
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium text-[#171614]">{item.name}</div>
-                          <div className="mt-0.5 text-xs text-[#5C5852]">
-                            ₹{item.unitPriceInr} each
-                            {item.listedAllergens.length > 0
-                              ? ` · ${item.listedAllergens.join(', ')}`
-                              : ''}
-                          </div>
-                          {item.acknowledgedWarnings && item.acknowledgedWarnings.length > 0 && (
-                            <div className="mt-1 inline-flex items-center gap-1 rounded bg-[#FEF3C7] px-1.5 py-0.5 text-[10px] font-medium text-[#92400E]">
-                              <AlertTriangle className="h-3 w-3 shrink-0" />
-                              Agreed: {item.acknowledgedWarnings.join(' · ')}
+                  {cart && cart.items.length > 0 && (
+                    <>
+                      <div className="divide-y divide-[#E5E2DC]">
+                        {cart.items.map((item) => (
+                          <div key={item.dishId} className="flex items-start justify-between gap-3 py-3">
+                            <div className="min-w-0">
+                              <div className="truncate text-sm font-medium text-[#171614]">{item.name}</div>
+                              <div className="mt-0.5 text-xs text-[#5C5852]">
+                                ₹{item.unitPriceInr} each
+                                {item.listedAllergens.length > 0
+                                  ? ` · ${item.listedAllergens.join(', ')}`
+                                  : ''}
+                              </div>
+                              {item.acknowledgedWarnings && item.acknowledgedWarnings.length > 0 && (
+                                <div className="mt-1 inline-flex items-center gap-1 rounded bg-[#FEF3C7] px-1.5 py-0.5 text-[10px] font-medium text-[#92400E]">
+                                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                                  Agreed: {item.acknowledgedWarnings.join(' · ')}
+                                </div>
+                              )}
                             </div>
-                          )}
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={cartBusyId === item.dishId}
+                                onClick={() => handleCartStep(item.dishId, item.quantity - 1)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#E5E2DC] text-[#171614] hover:bg-[#F8F7F4]"
+                                aria-label="Decrease quantity"
+                              >
+                                {item.quantity === 1 ? (
+                                  <Trash2 className="h-3.5 w-3.5 text-[#B91C1C]" />
+                                ) : (
+                                  <Minus className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                              <span className="w-6 text-center font-mono text-xs tabular-nums">
+                                {item.quantity}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={cartBusyId === item.dishId}
+                                onClick={() => handleCartStep(item.dishId, item.quantity + 1)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#E5E2DC] text-[#171614] hover:bg-[#F8F7F4]"
+                                aria-label="Increase quantity"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="space-y-1.5 border-t border-[#E5E2DC] pt-3 text-sm">
+                        <div className="flex justify-between text-[#5C5852]">
+                          <span>Subtotal</span>
+                          <span className="font-mono tabular-nums">{cart.formatted.subtotal}</span>
+                        </div>
+                        <div className="flex justify-between text-[#5C5852]">
+                          <span>GST ({cart.gstRate}%)</span>
+                          <span className="font-mono tabular-nums">{cart.formatted.gst}</span>
+                        </div>
+                        {(cart.deliveryFeeInr ?? 0) > 0 && (
+                          <div className="flex justify-between text-[#5C5852]">
+                            <span>Delivery Fee</span>
+                            <span className="font-mono tabular-nums">
+                              {cart.formatted.deliveryFee ?? `₹${cart.deliveryFeeInr}`}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex justify-between font-medium text-[#171614]">
+                          <span>Grand Total</span>
+                          <span className="font-mono tabular-nums">{cart.formatted.grandTotal}</span>
+                        </div>
+                        <div className="flex items-center gap-1 pt-1 font-mono text-xs text-[#5C5852] tabular-nums">
+                          <Clock className="h-3.5 w-3.5" />
+                          ETA ~{cart.etaMinutes} min · Delivery {cart.formatted.deliveryFee ?? '₹0'}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={confirmBusy}
+                        onClick={handleManualPreview}
+                        className="w-full rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white transition hover:bg-[#0B3D25] disabled:opacity-60"
+                      >
+                        Preview Order
+                      </button>
+                    </>
+                  )}
+
+                  {/* Active Open Group Orders right inside Live Cart */}
+                  {openGroups
+                    .filter((g) => g.items.length > 0)
+                    .map((grp) => (
+                      <div
+                        key={grp.id}
+                        className="space-y-3 rounded-xl border border-[#0F5132]/30 bg-[#F6FAF7] p-3.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] font-medium uppercase tracking-wider text-[#0F5132]">
+                              Group Order · {grp.name}
+                            </div>
+                            <div className="font-mono text-[10px] text-[#5C5852]">
+                              {grp.id} · {grp.restaurantCount} restaurant
+                              {grp.restaurantCount === 1 ? '' : 's'}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleCancelOpenGroup(grp.id)}
+                            className="text-[11px] text-[#B91C1C] hover:underline"
+                          >
+                            Cancel
+                          </button>
                         </div>
 
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={cartBusyId === item.dishId}
-                            onClick={() => handleCartStep(item.dishId, item.quantity - 1)}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#E5E2DC] text-[#171614] hover:bg-[#F8F7F4]"
-                            aria-label="Decrease quantity"
-                          >
-                            {item.quantity === 1 ? (
-                              <Trash2 className="h-3.5 w-3.5 text-[#B91C1C]" />
-                            ) : (
-                              <Minus className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                          <span className="w-6 text-center font-mono text-xs tabular-nums">
-                            {item.quantity}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={cartBusyId === item.dishId}
-                            onClick={() => handleCartStep(item.dishId, item.quantity + 1)}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#E5E2DC] text-[#171614] hover:bg-[#F8F7F4]"
-                            aria-label="Increase quantity"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                          </button>
+                        <div className="space-y-2.5">
+                          {(grp.restaurantGroups ?? []).map((rg) => (
+                            <div
+                              key={rg.restaurantId}
+                              className="rounded-lg border border-[#E5E2DC] bg-white p-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#171614]">
+                                <span className="truncate font-serif italic text-[#0F5132]">
+                                  {rg.restaurantName}
+                                </span>
+                                <span className="shrink-0 font-mono text-[10px] text-[#5C5852] tabular-nums">
+                                  ~{rg.etaMinutes}m
+                                </span>
+                              </div>
+                              <div className="mt-1.5 divide-y divide-[#E5E2DC]">
+                                {rg.items.map((it) => {
+                                  const busy =
+                                    groupBusyKey === `${grp.id}:${it.guestId}:${it.dishId}`;
+                                  return (
+                                    <div
+                                      key={`${it.guestId}_${it.dishId}`}
+                                      className="flex items-center justify-between gap-2 py-1.5 text-xs"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="truncate font-medium text-[#171614]">
+                                          {it.name}
+                                        </div>
+                                        <div className="text-[10px] text-[#5C5852]">
+                                          {it.guestName} · ₹{it.unitPriceInr}
+                                        </div>
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() =>
+                                            handleGroupItemStep(
+                                              grp.id,
+                                              it.guestId,
+                                              it.dishId,
+                                              it.quantity - 1
+                                            )
+                                          }
+                                          className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E5E2DC] bg-white text-[#171614]"
+                                          aria-label="Decrease group item quantity"
+                                        >
+                                          {it.quantity === 1 ? (
+                                            <Trash2 className="h-3 w-3 text-[#B91C1C]" />
+                                          ) : (
+                                            <Minus className="h-3 w-3" />
+                                          )}
+                                        </button>
+                                        <span className="w-5 text-center font-mono text-[11px] tabular-nums">
+                                          {it.quantity}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() =>
+                                            handleGroupItemStep(
+                                              grp.id,
+                                              it.guestId,
+                                              it.dishId,
+                                              it.quantity + 1
+                                            )
+                                          }
+                                          className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E5E2DC] bg-white text-[#171614]"
+                                          aria-label="Increase group item quantity"
+                                        >
+                                          <Plus className="h-3 w-3" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
                         </div>
+
+                        <div className="space-y-1 border-t border-[#0F5132]/15 pt-2 text-xs">
+                          <div className="flex justify-between text-[#5C5852]">
+                            <span>Subtotal</span>
+                            <span className="font-mono tabular-nums">{grp.formatted.subtotal}</span>
+                          </div>
+                          <div className="flex justify-between text-[#5C5852]">
+                            <span>GST ({grp.gstRate}%)</span>
+                            <span className="font-mono tabular-nums">{grp.formatted.gst}</span>
+                          </div>
+                          <div className="flex justify-between font-medium text-[#171614]">
+                            <span>Total</span>
+                            <span className="font-mono tabular-nums">
+                              {grp.formatted.grandTotal}
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGroupPreview(grp);
+                            setGroupHighValueAck(false);
+                          }}
+                          className="w-full rounded-lg bg-[#0F5132] py-2 text-xs font-medium text-white transition hover:bg-[#0B3D25]"
+                        >
+                          Preview &amp; Place Group Order
+                        </button>
                       </div>
                     ))}
-                  </div>
-
-                  <div className="space-y-1.5 border-t border-[#E5E2DC] pt-3 text-sm">
-                    <div className="flex justify-between text-[#5C5852]">
-                      <span>Subtotal</span>
-                      <span className="font-mono tabular-nums">{cart.formatted.subtotal}</span>
-                    </div>
-                    <div className="flex justify-between text-[#5C5852]">
-                      <span>GST ({cart.gstRate}%)</span>
-                      <span className="font-mono tabular-nums">{cart.formatted.gst}</span>
-                    </div>
-                    {(cart.deliveryFeeInr ?? 0) > 0 && (
-                      <div className="flex justify-between text-[#5C5852]">
-                        <span>Delivery Fee</span>
-                        <span className="font-mono tabular-nums">
-                          {cart.formatted.deliveryFee ?? `₹${cart.deliveryFeeInr}`}
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex justify-between font-medium text-[#171614]">
-                      <span>Grand Total</span>
-                      <span className="font-mono tabular-nums">{cart.formatted.grandTotal}</span>
-                    </div>
-                    <div className="flex items-center gap-1 pt-1 font-mono text-xs text-[#5C5852] tabular-nums">
-                      <Clock className="h-3.5 w-3.5" />
-                      ETA ~{cart.etaMinutes} min · Delivery {cart.formatted.deliveryFee ?? '₹0'}
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={confirmBusy}
-                    onClick={handleManualPreview}
-                    className="w-full rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white transition hover:bg-[#0B3D25] disabled:opacity-60"
-                  >
-                    Preview Order
-                  </button>
                 </div>
               )}
             </>

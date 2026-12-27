@@ -381,6 +381,7 @@ export default function App() {
             onSessionChange={setSessionId}
             onCartUpdated={setCart}
             onOrdersUpdated={() => void refreshOrders()}
+            onUserUpdated={setUser}
             onRequestSignIn={() => void handleSignIn()}
             onNotice={showNotice}
           />

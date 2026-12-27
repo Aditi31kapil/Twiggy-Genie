@@ -54,6 +54,7 @@ export function GroupOrdersView({
   // New group form
   const [newName, setNewName] = useState('');
   const [newCity, setNewCity] = useState(user?.city ?? 'Bengaluru');
+  const [includeHost, setIncludeHost] = useState(true);
   const [creating, setCreating] = useState(false);
 
   // Add guest form
@@ -61,6 +62,12 @@ export function GroupOrdersView({
   const [guestDiet, setGuestDiet] = useState<DietType>('veg');
   const [guestAllergens, setGuestAllergens] = useState<string[]>([]);
   const [addingGuest, setAddingGuest] = useState(false);
+
+  // Edit existing guest preferences
+  const [editingGuestId, setEditingGuestId] = useState<number | null>(null);
+  const [editDiet, setEditDiet] = useState<DietType>('veg');
+  const [editAllergens, setEditAllergens] = useState<string[]>([]);
+  const [savingGuestEdit, setSavingGuestEdit] = useState(false);
 
   // Menu browser for adding dishes per guest
   const [restaurants, setRestaurants] = useState<RestaurantOption[]>([]);
@@ -112,9 +119,6 @@ export function GroupOrdersView({
   useEffect(() => {
     setNeedsHighValueAck(false);
     if (!activeGroup) return;
-    if (activeGroup.restaurantId) {
-      setSelectedRestId(activeGroup.restaurantId);
-    }
     if (activeGroup.guests.length > 0) {
       setTargetGuestId((prev) =>
         prev && activeGroup.guests.some((g) => g.id === prev)
@@ -124,7 +128,7 @@ export function GroupOrdersView({
     } else {
       setTargetGuestId(null);
     }
-  }, [activeGroup?.id, activeGroup?.restaurantId, activeGroup?.guests.length]);
+  }, [activeGroup?.id, activeGroup?.guests.length]);
 
   useEffect(() => {
     const city = activeGroup?.city;
@@ -134,13 +138,13 @@ export function GroupOrdersView({
       .then((data) => {
         const list = (data.restaurants ?? []) as RestaurantOption[];
         setRestaurants(list);
-        if (!activeGroup?.restaurantId && list.length > 0) {
+        if (list.length > 0) {
           const openOne = list.find((r) => r.currentlyOpen) ?? list[0];
           setSelectedRestId((prev) => (prev && list.some((r) => r.id === prev) ? prev : openOne.id));
         }
       })
       .catch(() => {});
-  }, [activeGroup?.city, activeGroup?.restaurantId]);
+  }, [activeGroup?.city]);
 
   useEffect(() => {
     if (!selectedRestId) {
@@ -172,7 +176,11 @@ export function GroupOrdersView({
     try {
       const res = await authFetch('/api/group-orders', {
         method: 'POST',
-        body: JSON.stringify({ name: newName.trim() || 'Group Order', city: newCity }),
+        body: JSON.stringify({
+          name: newName.trim() || 'Group Order',
+          city: newCity,
+          includeHost,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -181,7 +189,7 @@ export function GroupOrdersView({
       }
       setNewName('');
       replaceGroup(data as GroupOrderView);
-      onNotice('Group order created. Add guests with their diet and allergies.');
+      onNotice('Group order created. Add guests or pick dishes across restaurants in this city.');
     } catch {
       onNotice('Could not create group order.', 'error');
     } finally {
@@ -240,6 +248,38 @@ export function GroupOrdersView({
     }
   }
 
+  function startEditGuest(guest: GroupOrderGuestView) {
+    setEditingGuestId(guest.id);
+    setEditDiet(guest.diet);
+    setEditAllergens([...guest.allergens]);
+  }
+
+  async function handleSaveGuestEdit(guestId: number) {
+    if (!activeGroup) return;
+    setSavingGuestEdit(true);
+    try {
+      const res = await authFetch(
+        `/api/group-orders/${encodeURIComponent(activeGroup.id)}/guests/${guestId}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ diet: editDiet, allergens: editAllergens }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        onNotice(data?.error?.message ?? 'Could not update guest preferences.', 'error');
+        return;
+      }
+      replaceGroup(data as GroupOrderView);
+      setEditingGuestId(null);
+      onNotice('Updated guest diet & allergen preferences.');
+    } catch {
+      onNotice('Could not update guest preferences.', 'error');
+    } finally {
+      setSavingGuestEdit(false);
+    }
+  }
+
   async function handleItemStep(
     guestId: number,
     dishId: string,
@@ -288,7 +328,8 @@ export function GroupOrdersView({
       setNeedsHighValueAck(false);
       await loadGroups();
       onOrdersUpdated();
-      onNotice(`Group order placed (${data.orderId}) for ${data.formatted?.grandTotal ?? ''}.`);
+      const placedIds = Array.isArray(data.orderIds) ? data.orderIds.join(', ') : data.orderId;
+      onNotice(`Group order placed (${placedIds}) for ${data.formatted?.grandTotal ?? ''}.`);
     } catch {
       onNotice('Could not place group order.', 'error');
     } finally {
@@ -349,8 +390,8 @@ export function GroupOrdersView({
         <div>
           <h1 className="text-3xl font-medium tracking-tight text-[#171614]">Group Orders</h1>
           <p className="mt-1 text-sm text-[#5C5852]">
-            Strict per-guest diet and allergen blocking on one shared restaurant bill (GST {gstRate}%).
-            Guest names are displayed strictly as untrusted text.
+            Order across multiple restaurants in one city with strict per-guest safety checks (GST{' '}
+            {gstRate}%). Splits into tracked orders per restaurant on checkout.
           </p>
         </div>
 
@@ -360,8 +401,8 @@ export function GroupOrdersView({
             maxLength={60}
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
-            placeholder="e.g. Friday Team Lunch"
-            className="w-52 rounded-lg border border-[#E5E2DC] bg-white px-3 py-2 text-sm text-[#171614] outline-none focus:border-[#0F5132]"
+            placeholder="e.g. Friday Lunch or Brownie + Dosa"
+            className="w-56 rounded-lg border border-[#E5E2DC] bg-white px-3 py-2 text-sm text-[#171614] outline-none focus:border-[#0F5132]"
           />
           <select
             value={newCity}
@@ -374,6 +415,15 @@ export function GroupOrdersView({
               </option>
             ))}
           </select>
+          <label className="inline-flex items-center gap-1.5 text-xs text-[#5C5852]">
+            <input
+              type="checkbox"
+              checked={includeHost}
+              onChange={(e) => setIncludeHost(e.target.checked)}
+              className="accent-[#0F5132]"
+            />
+            Include me
+          </label>
           <button
             type="submit"
             disabled={creating}
@@ -451,28 +501,34 @@ export function GroupOrdersView({
                         </select>
                       </div>
 
-                      <div className="flex flex-wrap gap-1.5">
-                        {CANONICAL_ALLERGENS.map((alg) => {
-                          const active = guestAllergens.includes(alg);
-                          return (
-                            <button
-                              key={alg}
-                              type="button"
-                              onClick={() =>
-                                setGuestAllergens((prev) =>
-                                  prev.includes(alg) ? prev.filter((x) => x !== alg) : [...prev, alg]
-                                )
-                              }
-                              className={`rounded border px-2 py-0.5 text-[11px] capitalize transition ${
-                                active
-                                  ? 'border-[#B91C1C] bg-[#FEF2F2] text-[#B91C1C]'
-                                  : 'border-[#E5E2DC] bg-[#F8F7F4] text-[#5C5852]'
-                              }`}
-                            >
-                              No {alg.replace('_', ' ')}
-                            </button>
-                          );
-                        })}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-medium text-[#5C5852]">
+                          Exclude allergens for this guest{' '}
+                          <span className="font-normal">(none selected = include all listed)</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {CANONICAL_ALLERGENS.map((alg) => {
+                            const active = guestAllergens.includes(alg);
+                            return (
+                              <button
+                                key={alg}
+                                type="button"
+                                onClick={() =>
+                                  setGuestAllergens((prev) =>
+                                    prev.includes(alg) ? prev.filter((x) => x !== alg) : [...prev, alg]
+                                  )
+                                }
+                                className={`rounded border px-2 py-0.5 text-[11px] capitalize transition ${
+                                  active
+                                    ? 'border-[#B91C1C] bg-[#FEF2F2] text-[#B91C1C]'
+                                    : 'border-[#E5E2DC] bg-[#F8F7F4] text-[#5C5852]'
+                                }`}
+                              >
+                                No {alg.replace('_', ' ')}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       <button
@@ -501,11 +557,27 @@ export function GroupOrdersView({
                               }`}
                             >
                               {g.guestName}
+                              {g.isHost && (
+                                <span className="ml-1.5 rounded bg-[#F0F7F3] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#0F5132]">
+                                  You
+                                </span>
+                              )}
                             </button>
                             <div className="flex items-center gap-2">
                               <span className="font-mono text-xs tabular-nums text-[#5C5852]">
                                 ₹{g.subtotalInr}
                               </span>
+                              {activeGroup.status === 'OPEN' && !g.isHost && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    editingGuestId === g.id ? setEditingGuestId(null) : startEditGuest(g)
+                                  }
+                                  className="text-[11px] font-medium text-[#0F5132] hover:underline"
+                                >
+                                  {editingGuestId === g.id ? 'Close' : 'Edit'}
+                                </button>
+                              )}
                               {activeGroup.status === 'OPEN' && (
                                 <button
                                   type="button"
@@ -520,8 +592,67 @@ export function GroupOrdersView({
                           </div>
                           <div className="mt-0.5 text-xs text-[#5C5852]">
                             {g.diet}
-                            {g.allergens.length > 0 ? ` · Avoid: ${g.allergens.join(', ')}` : ' · No allergen limits'}
+                            {g.allergens.length > 0
+                              ? ` · Avoid: ${g.allergens.join(', ')}`
+                              : ' · All listed allergens included'}
                           </div>
+
+                          {activeGroup.status === 'OPEN' && editingGuestId === g.id && (
+                            <div className="mt-2.5 space-y-2 rounded-lg border border-[#E5E2DC] bg-[#FAF9F6] p-2.5">
+                              <select
+                                value={editDiet}
+                                onChange={(e) => setEditDiet(e.target.value as DietType)}
+                                className="w-full rounded-md border border-[#E5E2DC] bg-white px-2.5 py-1.5 text-xs text-[#171614] outline-none focus:border-[#0F5132]"
+                              >
+                                <option value="veg">Veg</option>
+                                <option value="jain">Jain</option>
+                                <option value="eggetarian">Eggetarian</option>
+                                <option value="nonveg">Non-Veg</option>
+                              </select>
+                              <div className="flex flex-wrap gap-1">
+                                {CANONICAL_ALLERGENS.map((alg) => {
+                                  const active = editAllergens.includes(alg);
+                                  return (
+                                    <button
+                                      key={alg}
+                                      type="button"
+                                      onClick={() =>
+                                        setEditAllergens((prev) =>
+                                          prev.includes(alg)
+                                            ? prev.filter((x) => x !== alg)
+                                            : [...prev, alg]
+                                        )
+                                      }
+                                      className={`rounded border px-2 py-0.5 text-[10px] capitalize transition ${
+                                        active
+                                          ? 'border-[#B91C1C] bg-[#FEF2F2] text-[#B91C1C]'
+                                          : 'border-[#E5E2DC] bg-white text-[#5C5852]'
+                                      }`}
+                                    >
+                                      No {alg.replace('_', ' ')}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <div className="flex justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingGuestId(null)}
+                                  className="rounded border border-[#E5E2DC] bg-white px-2 py-1 text-[11px] text-[#5C5852]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingGuestEdit}
+                                  onClick={() => void handleSaveGuestEdit(g.id)}
+                                  className="rounded bg-[#0F5132] px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-60"
+                                >
+                                  {savingGuestEdit ? 'Saving…' : 'Save'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
 
                           {g.items.length > 0 && (
                             <div className="mt-2 space-y-1.5">
@@ -532,6 +663,9 @@ export function GroupOrdersView({
                                 >
                                   <div className="min-w-0">
                                     <div className="truncate font-medium text-[#171614]">{it.name}</div>
+                                    <div className="truncate text-[11px] text-[#5C5852]">
+                                      {it.restaurantName}
+                                    </div>
                                     {it.conflictReason && (
                                       <div className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-[#B91C1C]">
                                         <AlertTriangle className="h-3 w-3 shrink-0" />
@@ -582,6 +716,21 @@ export function GroupOrdersView({
                     <h3 className="text-sm font-medium text-[#171614]">Combined Bill</h3>
                     <ShieldCheck className="h-4 w-4 text-[#0F5132]" />
                   </div>
+                  {(activeGroup.restaurantGroups ?? []).length > 1 && (
+                    <div className="mt-3 space-y-1.5 border-b border-[#E5E2DC] pb-3 text-xs">
+                      {(activeGroup.restaurantGroups ?? []).map((rg) => (
+                        <div key={rg.restaurantId} className="flex justify-between gap-2 text-[#5C5852]">
+                          <span className="truncate">
+                            {rg.restaurantName} · ~{rg.etaMinutes}m
+                          </span>
+                          <span className="font-mono tabular-nums text-[#171614]">
+                            {rg.formatted.grandTotal}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="mt-3 space-y-1.5 text-sm">
                     <div className="flex justify-between text-[#5C5852]">
                       <span>Subtotal</span>
@@ -603,7 +752,7 @@ export function GroupOrdersView({
                     </div>
                     {activeGroup.etaMinutes > 0 && (
                       <div className="font-mono text-xs text-[#5C5852] tabular-nums">
-                        ETA ~{activeGroup.etaMinutes} min
+                        Max ETA ~{activeGroup.etaMinutes} min
                       </div>
                     )}
                   </div>
@@ -619,9 +768,12 @@ export function GroupOrdersView({
                     </div>
                   )}
 
-                  {activeGroup.orderId && (
+                  {(activeGroup.orderIds?.length > 0 || activeGroup.orderId) && (
                     <p className="mt-3 font-mono text-xs text-[#0F5132]">
-                      Placed as Order {activeGroup.orderId}
+                      Placed as Order{' '}
+                      {activeGroup.orderIds?.length > 0
+                        ? activeGroup.orderIds.join(', ')
+                        : activeGroup.orderId}
                     </p>
                   )}
 
@@ -664,9 +816,8 @@ export function GroupOrdersView({
                     Restaurant ({activeGroup.city})
                     <select
                       value={selectedRestId}
-                      disabled={Boolean(activeGroup.restaurantId)}
                       onChange={(e) => setSelectedRestId(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-[#E5E2DC] bg-[#F8F7F4] px-3 py-2 text-sm text-[#171614] outline-none focus:border-[#0F5132] disabled:opacity-70"
+                      className="mt-1 w-full rounded-lg border border-[#E5E2DC] bg-[#F8F7F4] px-3 py-2 text-sm text-[#171614] outline-none focus:border-[#0F5132]"
                     >
                       {restaurants.map((r) => (
                         <option key={r.id} value={r.id}>

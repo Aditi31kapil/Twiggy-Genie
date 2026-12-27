@@ -146,8 +146,9 @@ export function ProfileView({ user, onUserUpdated, onNotice }: ProfileViewProps)
       <div className="border-b border-[#E5E2DC] pb-5">
         <h1 className="text-3xl font-medium tracking-tight text-[#171614]">Profile & MCP Access</h1>
         <p className="mt-1 text-sm text-[#5C5852]">
-          Genie and external MCP clients always enforce your saved diet, allergies, and city. Chat
-          messages can make these stricter, never looser.
+          Your default diet and allergens apply to personal orders and external MCP clients. You can
+          adjust them directly inside Genie, switch browse filters freely in Explore, and set
+          separate preferences for each guest in Group Orders.
         </p>
       </div>
 

@@ -256,21 +256,43 @@ test('orders above ₹2,000 require explicit second confirmation (highValueConfi
   assert.ok(placed.totalPaise > 200_000);
 });
 
-test('group orders enforce per-guest diet/allergens, single restaurant, untrusted names, ownership, and >₹2,000 gate', async () => {
-  const host = await makeUser({ city: 'Bengaluru' });
+test('group orders support same-city multi-restaurant orders, block cross-city & unsafe dishes, lock host profile, and split into tracked orders', async () => {
+  const host = await makeUser({ city: 'Bengaluru', diet: 'veg', allergens: ['peanut'] });
   const intruder = await makeUser({ city: 'Bengaluru' });
 
   const rest = findOpenRestaurant('Bengaluru');
   const otherRest = rawRestaurants.find(
     (r) => r.city === 'Bengaluru' && r.id !== rest.id && r.is_open && r.open_hours === '10:00-23:00'
   );
+  const crossCityRest = findOpenRestaurant('Mumbai');
   assert.ok(otherRest);
+
+  // Personal single cart MUST still strictly reject mixing two restaurants
+  const cartDishA = findSafeDish(rest.id, { vegOnly: true, excludeAllergens: ['peanut'] });
+  const cartDishB = findSafeDish(otherRest.id, { vegOnly: true, excludeAllergens: ['peanut'] });
+  await serviceMod.addToCart(host, { dishId: cartDishA.id, quantity: 1, mode: 'set' }, undefined, '13:00');
+  await assert.rejects(
+    () => serviceMod.addToCart(host, { dishId: cartDishB.id, quantity: 1, mode: 'add' }, undefined, '13:00'),
+    (err: unknown) => err instanceof CommerceError && err.code === ERROR_CODES.RESTAURANT_CONFLICT
+  );
 
   const group = await groupMod.createGroupOrder(host, {
     name: 'Team Lunch\u0007  <script>alert(1)</script>',
     city: 'Bengaluru',
+    includeHost: true,
   });
   assert.equal(group.name.includes('\u0007'), false);
+  const hostGuest = group.guests.find((g) => g.isHost);
+  assert.ok(hostGuest, 'Expected host guest entry when includeHost=true');
+
+  // Attempting to loosen host guest diet/allergens must stay locked to host saved profile (veg + peanut)
+  const lockedHostGroup = await groupMod.updateGroupGuest(host, group.id, hostGuest.id, {
+    diet: 'nonveg',
+    allergens: [],
+  });
+  const lockedHostGuest = lockedHostGroup.guests.find((g) => g.id === hostGuest.id)!;
+  assert.equal(lockedHostGuest.diet, 'veg');
+  assert.equal(lockedHostGuest.allergens.includes('peanut'), true);
 
   // Cross-user host check blocked
   await assert.rejects(
@@ -283,7 +305,7 @@ test('group orders enforce per-guest diet/allergens, single restaurant, untruste
     diet: 'veg',
     allergens: ['dairy'],
   });
-  const guest1 = withGuest1.guests[0];
+  const guest1 = withGuest1.guests.find((g) => !g.isHost)!;
   assert.equal(guest1.guestName.includes('\n'), false);
 
   const withGuest2 = await groupMod.addGroupGuest(host, group.id, {
@@ -311,7 +333,7 @@ test('group orders enforce per-guest diet/allergens, single restaurant, untruste
     );
   }
 
-  // Find a nonveg dish in rest -> must be blocked for Asha (DIET_BLOCKED)
+  // Find a nonveg dish in rest -> must be blocked for Asha AND for locked host guest (DIET_BLOCKED)
   const nonvegDish = rawDishes.find((d) => d.restaurant_id === rest.id && d.veg_type === 'nonveg');
   if (nonvegDish) {
     await assert.rejects(
@@ -325,9 +347,20 @@ test('group orders enforce per-guest diet/allergens, single restaurant, untruste
         }),
       (err: unknown) => err instanceof CommerceError && err.code === ERROR_CODES.DIET_BLOCKED
     );
+    await assert.rejects(
+      () =>
+        groupMod.upsertGroupOrderItem(host, group.id, {
+          guestId: lockedHostGuest.id,
+          dishId: nonvegDish.id,
+          quantity: 1,
+          mode: 'set',
+          clockOverride: '13:00',
+        }),
+      (err: unknown) => err instanceof CommerceError && err.code === ERROR_CODES.DIET_BLOCKED
+    );
   }
 
-  // Safe veg dairy-free dish for Asha succeeds
+  // Safe veg dairy-free dish from Restaurant A for Asha succeeds
   const safeVegDish = findSafeDish(rest.id, { vegOnly: true, excludeAllergens: ['dairy'] });
   await groupMod.upsertGroupOrderItem(host, group.id, {
     guestId: guest1.id,
@@ -337,13 +370,13 @@ test('group orders enforce per-guest diet/allergens, single restaurant, untruste
     clockOverride: '13:00',
   });
 
-  // Mixing another restaurant must be rejected with RESTAURANT_CONFLICT
-  const otherDish = findSafeDish(otherRest.id);
+  // Cross-city mixing MUST still be rejected with RESTAURANT_CONFLICT
+  const crossCityDish = findSafeDish(crossCityRest.id);
   await assert.rejects(
     () =>
       groupMod.upsertGroupOrderItem(host, group.id, {
         guestId: guest2.id,
-        dishId: otherDish.id,
+        dishId: crossCityDish.id,
         quantity: 1,
         mode: 'set',
         clockOverride: '13:00',
@@ -351,30 +384,94 @@ test('group orders enforce per-guest diet/allergens, single restaurant, untruste
     (err: unknown) => err instanceof CommerceError && err.code === ERROR_CODES.RESTAURANT_CONFLICT
   );
 
-  // Build total > ₹2,000 for Kabir from the same restaurant
-  const priceyDish = rawDishes
-    .filter((d) => d.restaurant_id === rest.id)
+  // Same-city second restaurant (Restaurant B) IS allowed in a Group Order!
+  const priceyDishB = rawDishes
+    .filter((d) => d.restaurant_id === otherRest.id)
     .sort((a, b) => b.price - a.price)[0];
-  const qty = Math.max(1, Math.ceil(2100 / priceyDish.price));
-  await groupMod.upsertGroupOrderItem(host, group.id, {
+  const qty = Math.max(1, Math.ceil(2100 / priceyDishB.price));
+  const multiGroup = await groupMod.upsertGroupOrderItem(host, group.id, {
     guestId: guest2.id,
-    dishId: priceyDish.id,
+    dishId: priceyDishB.id,
     quantity: qty,
     mode: 'set',
     clockOverride: '13:00',
   });
+  assert.equal(multiGroup.restaurantCount, 2);
+  assert.equal(multiGroup.restaurantGroups.length, 2);
 
-  // First placement without highValueConfirmed rejected
+  // First placement without highValueConfirmed rejected based on COMBINED grand total
   await assert.rejects(
     () => groupMod.placeGroupOrder(host, group.id, { highValueConfirmed: false, clockOverride: '13:00' }),
     (err: unknown) => err instanceof CommerceError && err.code === ERROR_CODES.HIGH_VALUE_CONFIRM_REQUIRED
   );
 
-  // Second placement with highValueConfirmed=true succeeds
+  // Second placement with highValueConfirmed=true creates 2 real tracked orders (one per restaurant)
   const placed = await groupMod.placeGroupOrder(host, group.id, {
     highValueConfirmed: true,
     clockOverride: '13:00',
   });
-  assert.ok(placed.orderId);
+  assert.equal(placed.restaurantCount, 2);
+  assert.equal(placed.orderIds.length, 2);
   assert.ok(placed.grandTotalPaise > 200_000);
+
+  // Both child orders work identically with live tracking & independent cancellation
+  const tracked0 = await serviceMod.trackOrder(host, placed.orderIds[0]);
+  const tracked1 = await serviceMod.trackOrder(host, placed.orderIds[1]);
+  assert.equal(tracked0.orderId, placed.orderIds[0]);
+  assert.equal(tracked1.orderId, placed.orderIds[1]);
+  assert.equal(tracked0.status, 'PLACED');
+  assert.equal(tracked1.status, 'PLACED');
+
+  const cancelled0 = await serviceMod.cancelOrder(host, placed.orderIds[0]);
+  assert.equal(cancelled0.status, 'CANCELLED');
+  const stillActive1 = await serviceMod.trackOrder(host, placed.orderIds[1]);
+  assert.equal(stillActive1.status, 'PLACED');
+});
+
+test('brownie search discloses diet/allergen blocks honestly and group search uses guest diet with no personal budget cap', async () => {
+  const host = await makeUser({ city: 'Bengaluru', diet: 'veg', allergens: ['peanut'], budget: 50 });
+
+  // Personal search as veg host hides Chocolate Brownies (egg/gluten/dairy) AND reports blockedSummary!
+  const personalSearch = await serviceMod.searchRestaurantsAndDishes(
+    host,
+    { query: 'brownie', limit: 10 },
+    undefined,
+    '13:00'
+  );
+  assert.equal(personalSearch.dishes.length, 0);
+  assert.ok(personalSearch.blockedSummary && personalSearch.blockedSummary.count >= 1);
+
+  const group = await groupMod.createGroupOrder(host, {
+    name: 'Dosa + Brownie',
+    city: 'Bengaluru',
+    includeHost: true,
+  });
+
+  // Add non-host guest Aakshi who is eggetarian with no dairy/gluten/egg allergy
+  await groupMod.addGroupGuest(host, group.id, {
+    guestName: 'Aakshi',
+    diet: 'eggetarian',
+    allergens: [],
+  });
+
+  // Group search for Aakshi finds Chocolate Brownies even though host is veg with a ₹50 budget!
+  const aakshiRes = await groupMod.searchDishesForGroupGuest(host, group.id, {
+    query: 'brownie',
+    guestName: 'Aakshi',
+    limit: 10,
+    clockOverride: '13:00',
+  });
+  assert.equal(aakshiRes.budgetLimitApplied, false);
+  assert.ok(aakshiRes.dishes.length >= 1, 'Expected Chocolate Brownies for eggetarian guest Aakshi');
+  assert.ok(aakshiRes.dishes.some((d) => d.name.toLowerCase().includes('brownie')));
+
+  // Group search for host (forSelf: true) MUST stay locked to host's veg diet and report blockedSummary
+  const selfRes = await groupMod.searchDishesForGroupGuest(host, group.id, {
+    query: 'brownie',
+    forSelf: true,
+    limit: 10,
+    clockOverride: '13:00',
+  });
+  assert.equal(selfRes.dishes.length, 0);
+  assert.ok(selfRes.blockedSummary && selfRes.blockedSummary.count >= 1);
 });

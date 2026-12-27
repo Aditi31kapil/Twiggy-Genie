@@ -613,10 +613,59 @@ export async function searchRestaurantsAndDishes(
   const queryText = (params.query ?? '').trim();
   const queryTerms = tokenizeSearchQuery(queryText);
 
+  // Track dishes matching query terms that were hidden by diet/allergen/price/ETA filters
+  // so Genie explains honestly WHY (e.g., "24 Chocolate Brownies exist but contain egg/dairy/gluten")
+  // instead of claiming the dish does not exist.
+  const DESSERT_REGEX =
+    /\b(brownie|gulab|jamun|rasmalai|custard|halwa|kheer|cake|ice\s*cream|kulfi|ladoo|laddu|jalebi|payasam|mysore\s*pak|tiramisu|mousse|pastry|sweet|dessert|falooda|barfi|rasgulla|shrikhand|phirni)\b/i;
+  const isDessertQuery = /\b(dessert|desserts|sweet|sweets|mithai|meetha)\b/i.test(queryText);
+  const dishMatchesQueryText = (dName: string, dBase: string) => {
+    if (isDessertQuery && DESSERT_REGEX.test(dName)) return true;
+    if (queryTerms.length === 0) return false;
+    const hay = `${dName} ${dBase}`.toLowerCase();
+    return queryTerms.every((t) => hay.includes(t));
+  };
+
+  let blockedByDiet = 0;
+  let blockedByAllergens = new Set<string>();
+  let blockedByAllergenCount = 0;
+  let blockedByPriceOrEta = 0;
+  let blockedTotal = 0;
+
+  if (queryTerms.length > 0) {
+    for (const d of allDishes) {
+      if (!restMap.has(d.restaurantId)) continue;
+      if (!dishMatchesQueryText(d.name, d.baseName)) continue;
+      const dietCheck = checkDietAllowed(d.vegType, d.jainFriendly, effectiveDiet);
+      const algCheck = checkAllergensAllowed(d.allergens, allergenCheck.canonical);
+      const rest = restMap.get(d.restaurantId)!;
+      const travelMin = travelMap.get(rest.id) ?? 15;
+      const etaMinutes = d.prepMinutes + travelMin;
+      const priced = calculateOrderTotals([{ priceInr: d.price, quantity: 1 }], gstRate);
+      const comparablePriceInr = user.budgetIncludesGst === false ? priced.subtotalInr : priced.grandTotalInr;
+      const priceBlocked = maxTotalInr !== null && comparablePriceInr > maxTotalInr;
+      const etaBlocked = maxEtaMin !== null && etaMinutes > maxEtaMin;
+
+      if (!dietCheck.allowed || !algCheck.allowed || priceBlocked || etaBlocked) {
+        blockedTotal += 1;
+        if (!dietCheck.allowed) blockedByDiet += 1;
+        if (!algCheck.allowed) {
+          blockedByAllergenCount += 1;
+          for (const a of Array.isArray(d.allergens) ? d.allergens : []) {
+            if (allergenCheck.canonical.includes(String(a).toLowerCase() as never)) {
+              blockedByAllergens.add(String(a).toLowerCase());
+            }
+          }
+        }
+        if (priceBlocked || etaBlocked) blockedByPriceOrEta += 1;
+      }
+    }
+  }
+
   const bm25Scores = computeNormalizedBm25(
     allowedDishes.map((d) => ({
       id: d.id,
-      text: `${d.name} ${d.baseName} ${d.restaurantName} ${d.cuisine} ${d.spiceLabel}`,
+      text: `${d.name} ${d.baseName} ${d.restaurantName} ${d.cuisine} ${d.spiceLabel}${DESSERT_REGEX.test(d.name) ? ' dessert sweet mithai' : ''}`,
     })),
     queryTerms
   );
@@ -641,10 +690,36 @@ export async function searchRestaurantsAndDishes(
   });
 
   const limit = Math.min(Math.max(params.limit ?? 12, 1), 40);
+  const hasBm25Match = scored.some((s) => s.bm25Norm > 0);
   const topScored =
-    queryTerms.length > 0 && scored.some((s) => s.bm25Norm > 0)
-      ? scored.filter((s) => s.bm25Norm > 0).slice(0, limit)
+    queryTerms.length > 0
+      ? hasBm25Match
+        ? scored.filter((s) => s.bm25Norm > 0).slice(0, limit)
+        : blockedTotal > 0 || !preferredCuisine
+          ? []
+          : scored.slice(0, limit)
       : scored.slice(0, limit);
+
+  const blockedReasons: string[] = [];
+  if (blockedByDiet > 0) {
+    blockedReasons.push(`${blockedByDiet} hidden by your diet (${effectiveDiet})`);
+  }
+  if (blockedByAllergenCount > 0) {
+    blockedReasons.push(
+      `${blockedByAllergenCount} hidden by allergen filter (${Array.from(blockedByAllergens).join(', ')})`
+    );
+  }
+  if (blockedByPriceOrEta > 0) {
+    blockedReasons.push(`${blockedByPriceOrEta} hidden by price/ETA limit`);
+  }
+  const blockedSummary =
+    blockedTotal > 0
+      ? {
+          count: blockedTotal,
+          reasons: blockedReasons,
+          note: `${blockedTotal} matching dish(es) exist in open ${user.city} restaurants but were filtered out: ${blockedReasons.join('; ')}.`,
+        }
+      : null;
 
   const matchingRestIds = new Set(topScored.map((s) => s.dish.restaurantId));
   const safeRestaurants: SafeRestaurantSummary[] = openRestaurants
@@ -688,6 +763,7 @@ export async function searchRestaurantsAndDishes(
       maxEtaMin,
     },
     totalMatchingDishes: queryTerms.length > 0 ? scored.filter((s) => s.bm25Norm > 0).length : scored.length,
+    blockedSummary,
     restaurants: safeRestaurants,
     dishes: topScored.map((s) => s.dish),
     rankingDebug: topScored.slice(0, 6).map((s) => ({

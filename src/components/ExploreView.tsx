@@ -11,7 +11,23 @@ import {
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import { CANONICAL_ALLERGENS, CITIES, type CartView, type UserProfile } from '../types.ts';
+import {
+  CANONICAL_ALLERGENS,
+  CITIES,
+  type CartView,
+  type DietType,
+  type UserProfile,
+} from '../types.ts';
+
+type ExploreDietFilter = 'all' | DietType;
+
+const DIET_LABELS: Record<ExploreDietFilter, string> = {
+  all: 'Any diet',
+  veg: 'Veg',
+  jain: 'Jain',
+  eggetarian: 'Eggetarian',
+  nonveg: 'Non-Veg',
+};
 
 interface RestaurantRow {
   id: string;
@@ -24,6 +40,7 @@ interface RestaurantRow {
   isOpenNow: boolean;
   closedReason: string | null;
   priceBand: number;
+  matchingDishCount?: number;
 }
 
 interface DishRow {
@@ -82,6 +99,9 @@ export function ExploreView({
 }: ExploreViewProps) {
   const [city, setCity] = useState<string>(user?.city ?? 'Bengaluru');
   const [query, setQuery] = useState('');
+  const [dietFilter, setDietFilter] = useState<ExploreDietFilter>(() =>
+    user?.diet ? user.diet : 'all'
+  );
   const [selectedAllergens, setSelectedAllergens] = useState<string[]>(() =>
     user?.allergens ? user.allergens.map((a) => a.toLowerCase()) : []
   );
@@ -118,6 +138,11 @@ export function ExploreView({
   }, [user?.id, profileAllergenKey]);
 
   useEffect(() => {
+    if (!user) return;
+    setDietFilter(user.diet ?? 'all');
+  }, [user?.id, user?.diet]);
+
+  useEffect(() => {
     function handleOutside(e: MouseEvent) {
       if (
         allergenDropdownRef.current &&
@@ -137,6 +162,8 @@ export function ExploreView({
     setLoading(true);
     const params = new URLSearchParams({ city });
     if (query.trim()) params.set('q', query.trim());
+    if (dietFilter !== 'all') params.set('diet', dietFilter);
+    if (selectedAllergens.length > 0) params.set('excludeAllergens', selectedAllergens.join(','));
     fetch(`/api/restaurants?${params.toString()}`)
       .then((r) => r.json())
       .then((data) => {
@@ -160,7 +187,7 @@ export function ExploreView({
     return () => {
       active = false;
     };
-  }, [city, query]);
+  }, [city, query, dietFilter, selectedAllergens]);
 
   useEffect(() => {
     if (!selectedRestId) return;
@@ -183,8 +210,10 @@ export function ExploreView({
     };
   }, [selectedRestId]);
 
+  const hasActiveFilter = selectedAllergens.length > 0 || dietFilter !== 'all' || Boolean(query.trim());
+
   useEffect(() => {
-    if (selectedAllergens.length === 0) {
+    if (!hasActiveFilter) {
       setSafeCounts({});
       setSafeDishes([]);
       setSafeTotal(0);
@@ -192,10 +221,10 @@ export function ExploreView({
     }
     let active = true;
     setSafeLoading(true);
-    const params = new URLSearchParams({
-      city,
-      allergens: selectedAllergens.join(','),
-    });
+    const params = new URLSearchParams({ city });
+    if (selectedAllergens.length > 0) params.set('allergens', selectedAllergens.join(','));
+    if (dietFilter !== 'all') params.set('diet', dietFilter);
+    if (query.trim()) params.set('q', query.trim());
     fetch(`/api/explore/allergen-highlights?${params.toString()}`)
       .then((r) => r.json())
       .then((data) => {
@@ -205,7 +234,7 @@ export function ExploreView({
         setSafeTotal(Number(data.totalSafe ?? 0));
       })
       .catch(() => {
-        if (active) onNotice('Could not load allergen-free dishes.', 'error');
+        if (active) onNotice('Could not load filtered dishes.', 'error');
       })
       .finally(() => {
         if (active) setSafeLoading(false);
@@ -213,7 +242,7 @@ export function ExploreView({
     return () => {
       active = false;
     };
-  }, [city, selectedAllergens]);
+  }, [city, selectedAllergens, dietFilter, query, hasActiveFilter]);
 
   const selectedRest = useMemo(
     () => restaurants.find((r) => r.id === selectedRestId) ?? null,
@@ -221,15 +250,45 @@ export function ExploreView({
   );
 
   const visibleDishes = useMemo(() => {
-    if (selectedAllergens.length === 0) return dishes;
-    return dishes.filter((d) => {
-      if (!Array.isArray(d.listedAllergens)) return false;
-      const lower = d.listedAllergens.map((a) => a.toLowerCase());
-      return !selectedAllergens.some((excl) => lower.includes(excl));
+    const base = dishes.filter((d) => {
+      if (dietFilter === 'veg' && d.vegType !== 'veg') return false;
+      if (dietFilter === 'eggetarian' && d.vegType !== 'veg' && d.vegType !== 'egg') return false;
+      if (dietFilter === 'jain' && (d.vegType !== 'veg' || !d.jainFriendly)) return false;
+      if (selectedAllergens.length > 0) {
+        if (!Array.isArray(d.listedAllergens)) return false;
+        const lower = d.listedAllergens.map((a) => a.toLowerCase());
+        if (selectedAllergens.some((excl) => lower.includes(excl))) return false;
+      }
+      return true;
     });
-  }, [dishes, selectedAllergens]);
+    const q = query.trim().toLowerCase();
+    if (!q) return base;
+    // Bubble matching dishes to the top when searching by dish name
+    return [...base].sort((a, b) => {
+      const aHit = a.name.toLowerCase().includes(q) || a.baseName.toLowerCase().includes(q);
+      const bHit = b.name.toLowerCase().includes(q) || b.baseName.toLowerCase().includes(q);
+      if (aHit === bHit) return b.rating - a.rating;
+      return aHit ? -1 : 1;
+    });
+  }, [dishes, selectedAllergens, dietFilter, query]);
 
   const hiddenDishCount = dishes.length - visibleDishes.length;
+  const differsFromProfile = useMemo(() => {
+    if (!user) return false;
+    const selKey = [...selectedAllergens].sort().join(',');
+    return dietFilter !== user.diet || selKey !== profileAllergenKey;
+  }, [user, dietFilter, selectedAllergens, profileAllergenKey]);
+
+  function resetToProfile() {
+    if (!user) return;
+    setDietFilter(user.diet ?? 'all');
+    setSelectedAllergens((user.allergens ?? []).map((a) => a.toLowerCase()));
+  }
+
+  function clearBrowseFilters() {
+    setDietFilter('all');
+    setSelectedAllergens([]);
+  }
 
   function toggleAllergen(allergen: string) {
     setSelectedAllergens((prev) =>
@@ -310,6 +369,24 @@ export function ExploreView({
             ))}
           </select>
 
+          {/* Diet Dropdown */}
+          <select
+            value={dietFilter}
+            onChange={(e) => setDietFilter(e.target.value as ExploreDietFilter)}
+            aria-label="Filter by diet"
+            className={`rounded-lg border px-3 py-2 text-sm font-medium outline-none transition focus:border-[#0F5132] ${
+              dietFilter !== 'all'
+                ? 'border-[#0F5132] bg-[#F0F7F3] text-[#0F5132]'
+                : 'border-[#E5E2DC] bg-white text-[#171614]'
+            }`}
+          >
+            <option value="all">Any diet</option>
+            <option value="veg">Veg only</option>
+            <option value="jain">Jain</option>
+            <option value="eggetarian">Eggetarian</option>
+            <option value="nonveg">Non-Veg (all)</option>
+          </select>
+
           {/* Allergens Exclusion Dropdown */}
           <div ref={allergenDropdownRef} className="relative">
             <button
@@ -323,8 +400,8 @@ export function ExploreView({
             >
               <ShieldCheck className="h-3.5 w-3.5" />
               <span>
-                Exclude allergens
-                {selectedAllergens.length > 0 ? ` (${selectedAllergens.length})` : ''}
+                Allergens
+                {selectedAllergens.length > 0 ? ` (${selectedAllergens.length} excl.)` : ''}
               </span>
               <ChevronDown className="h-4 w-4 opacity-70" />
             </button>
@@ -341,7 +418,7 @@ export function ExploreView({
                       onClick={() => setSelectedAllergens([])}
                       className="text-xs font-medium text-[#B91C1C] hover:underline"
                     >
-                      Clear
+                      Include all
                     </button>
                   )}
                 </div>
@@ -365,7 +442,8 @@ export function ExploreView({
                   })}
                 </div>
                 <p className="mt-2 border-t border-[#E5E2DC] pt-2 text-[11px] leading-snug text-[#5C5852]">
-                  Hides dishes containing any selected allergen and shows only safe options in {city}.
+                  Uncheck to include dishes listing that allergen while browsing {city}. Your saved
+                  personal cart safety checks still apply on checkout.
                 </p>
               </div>
             )}
@@ -378,32 +456,51 @@ export function ExploreView({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search venue or cuisine"
-              className="w-56 rounded-lg border border-[#E5E2DC] bg-white py-2 pl-9 pr-3 text-sm text-[#171614] placeholder:text-[#8C867D] outline-none focus:border-[#0F5132]"
+              placeholder="Search venue, cuisine, or dish"
+              className="w-60 rounded-lg border border-[#E5E2DC] bg-white py-2 pl-9 pr-3 text-sm text-[#171614] placeholder:text-[#8C867D] outline-none focus:border-[#0F5132]"
             />
           </div>
         </div>
       </div>
 
-      {/* Active Allergen Exclusion Bar */}
-      {selectedAllergens.length > 0 && (
+      {/* Active Diet & Allergen Browse Filter Bar */}
+      {(selectedAllergens.length > 0 || dietFilter !== 'all' || differsFromProfile) && (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#0F5132]/25 bg-[#F0F7F3] px-4 py-2.5 text-xs text-[#0F5132]">
           <div className="flex flex-wrap items-center gap-2">
             <ShieldCheck className="h-4 w-4 shrink-0 text-[#0F5132]" />
             <span>
-              Hiding dishes with:{' '}
-              <strong>{selectedAllergens.map(formatAllergenLabel).join(', ')}</strong>
-              {!safeLoading && ` · ${safeTotal} safe dishes across ${city}`}
+              Browsing:{' '}
+              <strong>{DIET_LABELS[dietFilter]}</strong>
+              {selectedAllergens.length > 0
+                ? ` · Excluding ${selectedAllergens.map(formatAllergenLabel).join(', ')}`
+                : ' · All listed allergens included'}
+              {!safeLoading && hasActiveFilter && ` · ${safeTotal} matching dishes in ${city}`}
+              {differsFromProfile && (
+                <span className="ml-1 text-[#92400E]">(Explore view differs from profile)</span>
+              )}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setSelectedAllergens([])}
-            className="inline-flex items-center gap-1 rounded border border-[#0F5132]/30 bg-white px-2 py-0.5 font-medium text-[#0F5132] hover:bg-[#E4F0E9]"
-          >
-            <X className="h-3 w-3" />
-            Clear filters
-          </button>
+          <div className="flex items-center gap-2">
+            {differsFromProfile && (
+              <button
+                type="button"
+                onClick={resetToProfile}
+                className="rounded border border-[#0F5132]/30 bg-white px-2 py-0.5 font-medium text-[#0F5132] hover:bg-[#E4F0E9]"
+              >
+                Reset to profile
+              </button>
+            )}
+            {(selectedAllergens.length > 0 || dietFilter !== 'all') && (
+              <button
+                type="button"
+                onClick={clearBrowseFilters}
+                className="inline-flex items-center gap-1 rounded border border-[#0F5132]/30 bg-white px-2 py-0.5 font-medium text-[#0F5132] hover:bg-[#E4F0E9]"
+              >
+                <X className="h-3 w-3" />
+                Show all dishes
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -469,7 +566,7 @@ export function ExploreView({
                         </span>
                       )}
 
-                      {selectedAllergens.length > 0 && !safeLoading && (
+                      {hasActiveFilter && !safeLoading && (
                         <span
                           className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${
                             safeCount > 0
@@ -478,7 +575,13 @@ export function ExploreView({
                           }`}
                         >
                           <ShieldCheck className="h-3 w-3" />
-                          {safeCount} safe
+                          {safeCount} match{safeCount === 1 ? '' : 'es'}
+                        </span>
+                      )}
+
+                      {query.trim() && (rest.matchingDishCount ?? 0) > 0 && (
+                        <span className="inline-block rounded bg-[#FFFBEB] px-1.5 py-0.5 text-[11px] font-medium text-[#92400E]">
+                          {rest.matchingDishCount} dish match{rest.matchingDishCount === 1 ? '' : 'es'}
                         </span>
                       )}
                     </div>
@@ -489,22 +592,27 @@ export function ExploreView({
           </div>
         </aside>
 
-        {/* Right Main Panel: Cross-Restaurant Safe Dishes + Selected Restaurant Filtered Menu */}
+        {/* Right Main Panel: Cross-Restaurant Matching Dishes + Selected Restaurant Filtered Menu */}
         <main className="space-y-6 lg:col-span-8">
-          {/* Cross-Restaurant Safe Dishes (shown whenever allergens are excluded) */}
-          {selectedAllergens.length > 0 && (
+          {/* Cross-Restaurant Matching Dishes (shown whenever diet, allergen, or search filter is active) */}
+          {hasActiveFilter && (
             <section className="rounded-xl border border-[#0F5132]/25 bg-[#F6FAF7]">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#0F5132]/15 px-5 py-3.5">
                 <div>
                   <h2 className="text-sm font-medium text-[#0F5132]">
-                    Allergen-Free Dishes Across {city}
+                    {query.trim()
+                      ? `Matching Dishes for "${query.trim()}" in ${city}`
+                      : `Dishes Matching Filters in ${city}`}
                   </h2>
                   <p className="text-xs text-[#5C5852]">
-                    Top-rated dishes free of {selectedAllergens.map(formatAllergenLabel).join(', ')}
+                    Diet: {DIET_LABELS[dietFilter]}
+                    {selectedAllergens.length > 0
+                      ? ` · Listed allergens do not include ${selectedAllergens.map(formatAllergenLabel).join(', ')} (cross-contact not covered)`
+                      : ' · Showing all listed allergens (cross-contact not covered)'}
                   </p>
                 </div>
                 <span className="font-mono text-xs font-medium text-[#0F5132] tabular-nums">
-                  {safeLoading ? 'Loading…' : `${safeTotal} safe dishes`}
+                  {safeLoading ? 'Loading…' : `${safeTotal} dishes`}
                 </span>
               </div>
 
@@ -512,7 +620,7 @@ export function ExploreView({
                 <p className="px-5 py-4 text-xs text-[#5C5852]">Checking menus across {city}…</p>
               ) : safeDishes.length === 0 ? (
                 <p className="px-5 py-4 text-xs text-[#5C5852]">
-                  No dishes in {city} are free of those selected allergens.
+                  No dishes in {city} match those filters. Try switching the Diet or Allergens dropdown above.
                 </p>
               ) : (
                 <div className="grid max-h-80 grid-cols-1 gap-2.5 overflow-y-auto p-4 sm:grid-cols-2">
@@ -532,7 +640,19 @@ export function ExploreView({
                     >
                       <div>
                         <div className="flex items-start justify-between gap-2">
-                          <span className="text-sm font-medium text-[#171614]">{dish.name}</span>
+                          <span className="inline-flex items-center gap-1.5 text-sm font-medium text-[#171614]">
+                            <span
+                              className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                                dish.vegType === 'veg'
+                                  ? 'bg-[#0F5132]'
+                                  : dish.vegType === 'egg'
+                                    ? 'bg-[#B45309]'
+                                    : 'bg-[#B91C1C]'
+                              }`}
+                              title={dish.vegType}
+                            />
+                            {dish.name}
+                          </span>
                           <span className="font-mono text-xs font-medium text-[#171614] tabular-nums">
                             ₹{dish.priceInr}
                           </span>
@@ -550,9 +670,13 @@ export function ExploreView({
                         </div>
                       </div>
                       <div className="mt-2.5 flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1 rounded bg-[#F0F7F3] px-1.5 py-0.5 text-[11px] font-medium text-[#0F5132]">
-                          <ShieldCheck className="h-3 w-3" />
-                          No {selectedAllergens.map(formatAllergenLabel).join(', ')}
+                        <span className="inline-flex items-center gap-1 truncate rounded bg-[#F0F7F3] px-1.5 py-0.5 text-[11px] font-medium text-[#0F5132]">
+                          <ShieldCheck className="h-3 w-3 shrink-0" />
+                          {selectedAllergens.length > 0
+                            ? `No ${selectedAllergens.map(formatAllergenLabel).join(', ')}`
+                            : dish.listedAllergens.length > 0
+                              ? dish.listedAllergens.map(formatAllergenLabel).join(', ')
+                              : 'None listed'}
                         </span>
                         <button
                           type="button"
@@ -589,10 +713,10 @@ export function ExploreView({
                     </h2>
                     <p className="mt-1 text-sm text-[#5C5852]">
                       {selectedRest.cuisine} · {selectedRest.city} · Hours {selectedRest.openHours} IST
-                      {selectedAllergens.length > 0 && hiddenDishCount > 0 && (
+                      {hiddenDishCount > 0 && (
                         <span>
                           {' '}
-                          · {hiddenDishCount} hidden ({selectedAllergens.map(formatAllergenLabel).join(', ')})
+                          · {hiddenDishCount} hidden by Explore filters
                         </span>
                       )}
                     </p>
@@ -624,9 +748,11 @@ export function ExploreView({
                 <p className="p-6 text-sm text-[#5C5852]">Loading menu…</p>
               ) : visibleDishes.length === 0 ? (
                 <p className="p-6 text-sm text-[#5C5852]">
+                  No dishes at this restaurant match the selected Diet ({DIET_LABELS[dietFilter]})
                   {selectedAllergens.length > 0
-                    ? `No dishes at this restaurant are free of ${selectedAllergens.map(formatAllergenLabel).join(', ')}.`
-                    : 'No dishes available for this restaurant.'}
+                    ? ` and allergen exclusions (${selectedAllergens.map(formatAllergenLabel).join(', ')})`
+                    : ''}
+                  . Try switching the filters above.
                 </p>
               ) : (
                 <div className="divide-y divide-[#E5E2DC]">

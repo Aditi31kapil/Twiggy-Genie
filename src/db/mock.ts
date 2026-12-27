@@ -407,6 +407,7 @@ function tableDefaults(tableName: string, row: Row, nextId: () => number): Row {
         restaurantId: null,
         status: 'OPEN',
         orderId: null,
+        orderIds: [],
         createdAt: now,
         updatedAt: now,
         ...row,
@@ -414,6 +415,7 @@ function tableDefaults(tableName: string, row: Row, nextId: () => number): Row {
     case 'group_order_guests':
       return {
         id: row['id'] ?? nextId(),
+        isHost: false,
         diet: 'veg',
         allergens: [],
         createdAt: now,

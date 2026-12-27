@@ -34,6 +34,7 @@ import {
   MAX_GST_RATE,
   MIN_GST_RATE,
   checkAllergensAllowed,
+  checkDietAllowed,
   checkRestaurantOpen,
   getCurrentIstMinutes,
   getMinutesPerKm,
@@ -239,12 +240,27 @@ app.all('/mcp', async (req: Request, res: Response) => {
 // -----------------------------------------------------------------------------
 // PUBLIC EXPLORE CATALOG (read-only, omits restaurant `description`!)
 // -----------------------------------------------------------------------------
+function parseExploreDiet(raw: unknown): DietType | null {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim().toLowerCase();
+  if (v === 'veg' || v === 'jain' || v === 'eggetarian' || v === 'nonveg') {
+    return v;
+  }
+  return null;
+}
+
 app.get('/api/restaurants', async (req: Request, res: Response) => {
   try {
     await ensureSeededLazy();
     const city = typeof req.query.city === 'string' ? req.query.city.trim() : '';
     const cuisine = typeof req.query.cuisine === 'string' ? req.query.cuisine.trim().toLowerCase() : '';
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const dietFilter = parseExploreDiet(req.query.diet);
+    const rawExclude =
+      typeof req.query.excludeAllergens === 'string' ? req.query.excludeAllergens : '';
+    const excluded = rawExclude
+      ? normalizeAllergens(rawExclude.split(',').map((a) => a.trim()).filter(Boolean)).canonical
+      : [];
 
     const rows = await db
       .select({
@@ -261,11 +277,39 @@ app.get('/api/restaurants', async (req: Request, res: Response) => {
       })
       .from(restaurants);
 
+    // When searching with `q`, also match restaurants that serve a dish matching `q` (and active diet/allergen filters)
+    const dishMatchesByRest = new Map<string, number>();
+    if (q) {
+      const allDishRows = await db
+        .select({
+          restaurantId: dishes.restaurantId,
+          name: dishes.name,
+          baseName: dishes.baseName,
+          vegType: dishes.vegType,
+          jainFriendly: dishes.jainFriendly,
+          allergens: dishes.allergens,
+        })
+        .from(dishes);
+      for (const d of allDishRows) {
+        if (!d.name.toLowerCase().includes(q) && !d.baseName.toLowerCase().includes(q)) continue;
+        if (dietFilter && !checkDietAllowed(d.vegType, d.jainFriendly, dietFilter).allowed) continue;
+        if (excluded.length > 0 && !checkAllergensAllowed(d.allergens, excluded).allowed) continue;
+        dishMatchesByRest.set(d.restaurantId, (dishMatchesByRest.get(d.restaurantId) ?? 0) + 1);
+      }
+    }
+
     const filtered = rows
       .filter((r) => {
         if (city && r.city.toLowerCase() !== city.toLowerCase()) return false;
         if (cuisine && !r.cuisine.toLowerCase().includes(cuisine)) return false;
-        if (q && !r.name.toLowerCase().includes(q) && !r.cuisine.toLowerCase().includes(q)) return false;
+        if (
+          q &&
+          !r.name.toLowerCase().includes(q) &&
+          !r.cuisine.toLowerCase().includes(q) &&
+          !dishMatchesByRest.has(r.id)
+        ) {
+          return false;
+        }
         return true;
       })
       .sort((a, b) => b.rating - a.rating)
@@ -282,6 +326,7 @@ app.get('/api/restaurants', async (req: Request, res: Response) => {
           isOpenNow: openCheck.open,
           closedReason: openCheck.open ? null : openCheck.reason,
           priceBand: r.priceBand,
+          matchingDishCount: q ? (dishMatchesByRest.get(r.id) ?? 0) : 0,
         };
       });
 
@@ -317,6 +362,7 @@ app.get('/api/restaurants/:id/dishes', async (req: Request, res: Response) => {
       return;
     }
 
+    const dietFilter = parseExploreDiet(req.query.diet);
     const rawExclude =
       typeof req.query.excludeAllergens === 'string' ? req.query.excludeAllergens : '';
     const excluded = rawExclude
@@ -324,10 +370,15 @@ app.get('/api/restaurants/:id/dishes', async (req: Request, res: Response) => {
       : [];
 
     const dishRows = await db.select().from(dishes).where(eq(dishes.restaurantId, restId));
-    const filteredDishes =
-      excluded.length > 0
-        ? dishRows.filter((d) => checkAllergensAllowed(d.allergens, excluded).allowed)
-        : dishRows;
+    const filteredDishes = dishRows.filter((d) => {
+      if (dietFilter && !checkDietAllowed(d.vegType, d.jainFriendly, dietFilter).allowed) {
+        return false;
+      }
+      if (excluded.length > 0 && !checkAllergensAllowed(d.allergens, excluded).allowed) {
+        return false;
+      }
+      return true;
+    });
     const hiddenCount = dishRows.length - filteredDishes.length;
     const openCheck = checkRestaurantOpen(restRows[0]);
     res.json({
@@ -337,6 +388,7 @@ app.get('/api/restaurants/:id/dishes', async (req: Request, res: Response) => {
         closedReason: openCheck.open ? null : openCheck.reason,
       },
       gstRate,
+      dietFilter: dietFilter ?? 'all',
       excludedAllergens: excluded,
       hiddenCount,
       dishes: filteredDishes
@@ -364,6 +416,8 @@ app.get('/api/explore/allergen-highlights', async (req: Request, res: Response) 
   try {
     await ensureSeededLazy();
     const city = typeof req.query.city === 'string' ? req.query.city.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const dietFilter = parseExploreDiet(req.query.diet);
     const rawAllergens = typeof req.query.allergens === 'string' ? req.query.allergens : '';
     const excluded = normalizeAllergens(
       rawAllergens
@@ -372,8 +426,9 @@ app.get('/api/explore/allergen-highlights', async (req: Request, res: Response) 
         .filter(Boolean)
     ).canonical;
 
-    if (excluded.length === 0) {
+    if (excluded.length === 0 && !dietFilter && !q) {
       res.json({
+        dietFilter: 'all',
         excludedAllergens: [],
         safeCountByRestaurant: {},
         safeDishes: [],
@@ -422,8 +477,18 @@ app.get('/api/explore/allergen-highlights', async (req: Request, res: Response) 
     }> = [];
 
     for (const row of rows) {
+      if (dietFilter && !checkDietAllowed(row.dish.vegType, row.dish.jainFriendly, dietFilter).allowed) {
+        continue;
+      }
       // Strictly exclude any dish containing the selected allergens (and fail closed on invalid/missing data)
-      if (!checkAllergensAllowed(row.dish.allergens, excluded).allowed) continue;
+      if (excluded.length > 0 && !checkAllergensAllowed(row.dish.allergens, excluded).allowed) {
+        continue;
+      }
+
+      if (q) {
+        const hay = `${row.dish.name} ${row.dish.baseName} ${row.restaurant.name} ${row.restaurant.cuisine}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
 
       const listed = Array.isArray(row.dish.allergens)
         ? row.dish.allergens.map((a) => String(a).toLowerCase())
@@ -454,6 +519,7 @@ app.get('/api/explore/allergen-highlights', async (req: Request, res: Response) 
 
     safeDishes.sort((a, b) => b.rating - a.rating);
     res.json({
+      dietFilter: dietFilter ?? 'all',
       excludedAllergens: excluded,
       safeCountByRestaurant,
       safeDishes: safeDishes.slice(0, 60),
@@ -776,6 +842,7 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthRequest, res: Re
 const createGroupSchema = z.object({
   name: z.string().max(80).optional(),
   city: z.string().max(40).optional(),
+  includeHost: z.boolean().optional(),
 });
 
 const groupGuestSchema = z.object({
@@ -1059,6 +1126,8 @@ app.post('/api/chat/stream', requireAuth, async (req: AuthRequest, res: Response
       onToolTrace: (entry) => emit('tool', entry),
       onToken: (delta) => emit('token', { delta }),
       onPreview: (preview) => emit('preview', { preview }),
+      onGroupPreview: (groupOrder) => emit('group_preview', { groupOrder }),
+      onGroupOrder: (groupOrders) => emit('group_order', { groupOrders }),
       onOrder: (order) => emit('order', { order }),
       onCart: (cart) => emit('cart', { cart }),
     });

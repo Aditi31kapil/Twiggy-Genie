@@ -357,6 +357,7 @@ export const groupOrders = pgTable(
     city: text('city').notNull(),
     status: text('status').$type<GroupOrderStatus>().notNull().default('OPEN'),
     orderId: text('order_id').references(() => orders.id, { onDelete: 'set null' }),
+    orderIds: jsonb('order_ids').$type<string[]>().notNull().default([]),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
@@ -372,6 +373,7 @@ export const groupOrderGuests = pgTable(
       .references(() => groupOrders.id, { onDelete: 'cascade' }),
     // Untrusted display text — never interpolated into HTML or LLM instructions
     guestName: text('guest_name').notNull(),
+    isHost: boolean('is_host').notNull().default(false),
     diet: text('diet').$type<DietType>().notNull().default('veg'),
     allergens: jsonb('allergens').$type<string[]>().notNull().default([]),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),

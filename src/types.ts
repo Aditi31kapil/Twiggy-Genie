@@ -170,6 +170,8 @@ export interface GroupOrderItemView {
   id: number;
   guestId: number;
   guestName: string;
+  restaurantId: string;
+  restaurantName: string;
   dishId: string;
   name: string;
   vegType: string;
@@ -185,11 +187,29 @@ export interface GroupOrderItemView {
 export interface GroupOrderGuestView {
   id: number;
   guestName: string;
+  isHost?: boolean;
   diet: DietType;
   allergens: string[];
   subtotalInr: number;
   itemCount: number;
   items: GroupOrderItemView[];
+}
+
+export interface GroupOrderRestaurantGroupView {
+  restaurantId: string;
+  restaurantName: string;
+  subtotalInr: number;
+  gstInr: number;
+  deliveryFeeInr: number;
+  grandTotalInr: number;
+  etaMinutes: number;
+  items: GroupOrderItemView[];
+  formatted: {
+    subtotal: string;
+    gst: string;
+    deliveryFee: string;
+    grandTotal: string;
+  };
 }
 
 export interface GroupOrderView {
@@ -198,8 +218,11 @@ export interface GroupOrderView {
   city: string;
   restaurantId: string | null;
   restaurantName: string | null;
+  restaurantCount: number;
+  restaurantGroups: GroupOrderRestaurantGroupView[];
   status: 'OPEN' | 'PLACED' | 'CANCELLED';
   orderId: string | null;
+  orderIds: string[];
   guests: GroupOrderGuestView[];
   items: GroupOrderItemView[];
   subtotalPaise: number;
