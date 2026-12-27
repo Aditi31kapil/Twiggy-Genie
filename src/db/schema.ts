@@ -341,3 +341,64 @@ export const evalResults = pgTable(
   },
   (t) => [index('eval_results_run_idx').on(t.runId)]
 );
+
+export type GroupOrderStatus = 'OPEN' | 'PLACED' | 'CANCELLED';
+
+export const groupOrders = pgTable(
+  'group_orders',
+  {
+    id: text('id').primaryKey(),
+    hostUserId: integer('host_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    // Untrusted display text — never interpolated into HTML or LLM instructions
+    name: text('name').notNull(),
+    restaurantId: text('restaurant_id').references(() => restaurants.id, { onDelete: 'set null' }),
+    city: text('city').notNull(),
+    status: text('status').$type<GroupOrderStatus>().notNull().default('OPEN'),
+    orderId: text('order_id').references(() => orders.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index('group_orders_host_idx').on(t.hostUserId)]
+);
+
+export const groupOrderGuests = pgTable(
+  'group_order_guests',
+  {
+    id: serial('id').primaryKey(),
+    groupOrderId: text('group_order_id')
+      .notNull()
+      .references(() => groupOrders.id, { onDelete: 'cascade' }),
+    // Untrusted display text — never interpolated into HTML or LLM instructions
+    guestName: text('guest_name').notNull(),
+    diet: text('diet').$type<DietType>().notNull().default('veg'),
+    allergens: jsonb('allergens').$type<string[]>().notNull().default([]),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index('group_order_guests_group_idx').on(t.groupOrderId)]
+);
+
+export const groupOrderItems = pgTable(
+  'group_order_items',
+  {
+    id: serial('id').primaryKey(),
+    groupOrderId: text('group_order_id')
+      .notNull()
+      .references(() => groupOrders.id, { onDelete: 'cascade' }),
+    guestId: integer('guest_id')
+      .notNull()
+      .references(() => groupOrderGuests.id, { onDelete: 'cascade' }),
+    dishId: text('dish_id')
+      .notNull()
+      .references(() => dishes.id, { onDelete: 'cascade' }),
+    quantity: integer('quantity').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index('group_order_items_group_idx').on(t.groupOrderId),
+    uniqueIndex('group_order_items_unique').on(t.groupOrderId, t.guestId, t.dishId),
+  ]
+);
+

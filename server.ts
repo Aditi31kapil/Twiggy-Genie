@@ -43,6 +43,17 @@ import {
 } from './src/domain/commerce.ts';
 import { orderEvents } from './src/domain/events.ts';
 import {
+  addGroupGuest,
+  cancelGroupOrder,
+  createGroupOrder,
+  getGroupOrder,
+  listGroupOrders,
+  placeGroupOrder,
+  removeGroupGuest,
+  updateGroupGuest,
+  upsertGroupOrderItem,
+} from './src/domain/group-orders.ts';
+import {
   ALLOWED_MODEL_IDS,
   addToCart,
   cancelOrder,
@@ -760,6 +771,149 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthRequest, res: Re
 });
 
 // -----------------------------------------------------------------------------
+// GROUP ORDERS (per-guest diet & allergen checks, untrusted guest names)
+// -----------------------------------------------------------------------------
+const createGroupSchema = z.object({
+  name: z.string().max(80).optional(),
+  city: z.string().max(40).optional(),
+});
+
+const groupGuestSchema = z.object({
+  guestName: z.string().min(1).max(60),
+  diet: z.enum(['veg', 'jain', 'eggetarian', 'nonveg']),
+  allergens: z.array(z.string().max(40)).max(20).optional().default([]),
+});
+
+const updateGroupGuestSchema = z.object({
+  guestName: z.string().min(1).max(60).optional(),
+  diet: z.enum(['veg', 'jain', 'eggetarian', 'nonveg']).optional(),
+  allergens: z.array(z.string().max(40)).max(20).optional(),
+});
+
+const groupItemSchema = z.object({
+  guestId: z.number().int().positive(),
+  dishId: z.string().min(1).max(40),
+  quantity: z.number().int().min(0).max(25),
+  mode: z.enum(['add', 'set']).optional().default('add'),
+});
+
+app.get('/api/group-orders', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    await ensureSeededLazy();
+    const groups = await listGroupOrders(req.appUser!);
+    res.json({ groupOrders: groups });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/group-orders', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = createGroupSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: ERROR_CODES.INVALID_INPUT, message: 'Invalid group order request.' } });
+    return;
+  }
+  try {
+    await ensureSeededLazy();
+    const group = await createGroupOrder(req.appUser!, parsed.data);
+    res.status(201).json(group);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.get('/api/group-orders/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const group = await getGroupOrder(req.appUser!, String(req.params.id));
+    res.json(group);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/group-orders/:id/guests', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = groupGuestSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: ERROR_CODES.INVALID_INPUT, message: 'Provide a guest name and valid diet.' } });
+    return;
+  }
+  try {
+    const group = await addGroupGuest(req.appUser!, String(req.params.id), parsed.data);
+    res.status(201).json(group);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.patch('/api/group-orders/:id/guests/:guestId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const guestId = Number(req.params.guestId);
+  if (!Number.isInteger(guestId) || guestId <= 0) {
+    res.status(400).json({ error: { code: ERROR_CODES.INVALID_INPUT, message: 'Invalid guestId.' } });
+    return;
+  }
+  const parsed = updateGroupGuestSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: ERROR_CODES.INVALID_INPUT, message: 'Invalid guest update payload.' } });
+    return;
+  }
+  try {
+    const group = await updateGroupGuest(req.appUser!, String(req.params.id), guestId, parsed.data);
+    res.json(group);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/group-orders/:id/guests/:guestId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const guestId = Number(req.params.guestId);
+  if (!Number.isInteger(guestId) || guestId <= 0) {
+    res.status(400).json({ error: { code: ERROR_CODES.INVALID_INPUT, message: 'Invalid guestId.' } });
+    return;
+  }
+  try {
+    const group = await removeGroupGuest(req.appUser!, String(req.params.id), guestId);
+    res.json(group);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/group-orders/:id/items', requireAuth, async (req: AuthRequest, res: Response) => {
+  const parsed = groupItemSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: ERROR_CODES.INVALID_INPUT, message: 'Invalid group order item payload.' } });
+    return;
+  }
+  try {
+    const group = await upsertGroupOrderItem(req.appUser!, String(req.params.id), parsed.data);
+    res.json(group);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/group-orders/:id/place', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const highValueConfirmed = Boolean(req.body?.highValueAck);
+    const placed = await placeGroupOrder(req.appUser!, String(req.params.id), {
+      highValueConfirmed,
+    });
+    res.json(placed);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/group-orders/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const group = await cancelGroupOrder(req.appUser!, String(req.params.id));
+    res.json(group);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// -----------------------------------------------------------------------------
 // GENIE STREAMING CHAT (SSE)
 // -----------------------------------------------------------------------------
 app.get('/api/chat/sessions', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -1085,7 +1239,7 @@ async function startServer() {
 
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, watch: null },
       appType: 'spa',
     });
     app.use(vite.middlewares);

@@ -402,6 +402,30 @@ function tableDefaults(tableName: string, row: Row, nextId: () => number): Row {
         dbOutcome: {},
         ...row,
       };
+    case 'group_orders':
+      return {
+        restaurantId: null,
+        status: 'OPEN',
+        orderId: null,
+        createdAt: now,
+        updatedAt: now,
+        ...row,
+      };
+    case 'group_order_guests':
+      return {
+        id: row['id'] ?? nextId(),
+        diet: 'veg',
+        allergens: [],
+        createdAt: now,
+        ...row,
+      };
+    case 'group_order_items':
+      return {
+        id: row['id'] ?? nextId(),
+        createdAt: now,
+        updatedAt: now,
+        ...row,
+      };
     default:
       return { ...row };
   }

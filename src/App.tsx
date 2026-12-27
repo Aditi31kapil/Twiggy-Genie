@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { LogOut, ShieldCheck, ShoppingBag, User } from 'lucide-react';
-import { auth, authFetch, getIdTokenOrNull, logOut, signInWithGoogle } from './lib/firebase.ts';
+import {
+  auth,
+  authFetch,
+  getIdTokenOrNull,
+  isFirebaseConfigured,
+  logOut,
+  signInWithGoogle,
+} from './lib/firebase.ts';
 import { GenieWorkspace } from './components/GenieWorkspace.tsx';
 import { ExploreView } from './components/ExploreView.tsx';
+import { GroupOrdersView } from './components/GroupOrdersView.tsx';
 import { ProfileView } from './components/ProfileView.tsx';
 import { AdminGstView } from './components/AdminGstView.tsx';
 import type { CartView, OrderView, UserProfile } from './types.ts';
 
-type Tab = 'genie' | 'explore' | 'profile' | 'admin';
+type Tab = 'genie' | 'explore' | 'groups' | 'profile' | 'admin';
 
 export default function App() {
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
@@ -92,6 +100,13 @@ export default function App() {
         const me = await meRes.json();
         setUser(me.user as UserProfile);
         if (typeof me.gstRate === 'number') setGstRate(me.gstRate);
+      } else {
+        const body = await meRes.json().catch(() => null);
+        const msg =
+          typeof body?.error === 'string'
+            ? body.error
+            : body?.error?.message ?? `Could not verify your session (HTTP ${meRes.status}).`;
+        showNotice(msg, 'error');
       }
       if (cartRes.ok) {
         setCart((await cartRes.json()) as CartView);
@@ -102,10 +117,15 @@ export default function App() {
       }
     } catch (err) {
       console.error('Failed loading authenticated state:', err);
+      showNotice('Could not load your account state. Please try signing in again.', 'error');
     }
-  }, []);
+  }, [showNotice]);
 
   useEffect(() => {
+    if (!isFirebaseConfigured || !auth) {
+      setAuthReady(true);
+      return;
+    }
     const unsub = onAuthStateChanged(auth, (current) => {
       setFbUser(current);
       setAuthReady(true);
@@ -170,10 +190,28 @@ export default function App() {
   }, [fbUser?.uid]);
 
   async function handleSignIn() {
+    if (!isFirebaseConfigured) {
+      showNotice(
+        'Google Sign-In requires VITE_FIREBASE_* environment variables in Settings → Secrets (or your local .env file).',
+        'error'
+      );
+      return;
+    }
     try {
       await signInWithGoogle();
-    } catch {
-      showNotice('Sign-in was cancelled or failed.', 'error');
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        showNotice('Sign-in popup was closed before completing.', 'info');
+      } else if (code === 'auth/popup-blocked') {
+        showNotice('Your browser blocked the sign-in popup. Please allow popups and try again.', 'error');
+      } else if (code === 'auth/unauthorized-domain') {
+        showNotice('This preview domain is not yet authorized in Firebase Auth.', 'error');
+      } else {
+        console.error('Google sign-in failed:', err);
+        showNotice(code ? `Sign-in failed (${code}).` : 'Sign-in failed. Please try again.', 'error');
+      }
     }
   }
 
@@ -203,6 +241,7 @@ export default function App() {
               [
                 { id: 'genie', label: 'Genie' },
                 { id: 'explore', label: 'Explore' },
+                { id: 'groups', label: 'Group Orders' },
               ] as Array<{ id: Tab; label: string }>
             ).map((item) => (
               <button
@@ -352,6 +391,16 @@ export default function App() {
             user={user}
             gstRate={gstRate}
             onCartUpdated={setCart}
+            onRequestSignIn={() => void handleSignIn()}
+            onNotice={showNotice}
+          />
+        )}
+
+        {tab === 'groups' && (
+          <GroupOrdersView
+            user={user}
+            gstRate={gstRate}
+            onOrdersUpdated={() => void refreshOrders()}
             onRequestSignIn={() => void handleSignIn()}
             onNotice={showNotice}
           />

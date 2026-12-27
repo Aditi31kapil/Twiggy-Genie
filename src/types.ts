@@ -165,3 +165,63 @@ export const CANONICAL_ALLERGENS = [
   'egg',
   'shellfish',
 ] as const;
+
+export interface GroupOrderItemView {
+  id: number;
+  guestId: number;
+  guestName: string;
+  dishId: string;
+  name: string;
+  vegType: string;
+  jainFriendly: boolean;
+  listedAllergens: string[];
+  unitPriceInr: number;
+  quantity: number;
+  lineTotalInr: number;
+  prepMinutes: number;
+  conflictReason: string | null;
+}
+
+export interface GroupOrderGuestView {
+  id: number;
+  guestName: string;
+  diet: DietType;
+  allergens: string[];
+  subtotalInr: number;
+  itemCount: number;
+  items: GroupOrderItemView[];
+}
+
+export interface GroupOrderView {
+  id: string;
+  name: string;
+  city: string;
+  restaurantId: string | null;
+  restaurantName: string | null;
+  status: 'OPEN' | 'PLACED' | 'CANCELLED';
+  orderId: string | null;
+  guests: GroupOrderGuestView[];
+  items: GroupOrderItemView[];
+  subtotalPaise: number;
+  gstRate: number;
+  gstPaise: number;
+  deliveryFeePaise: number;
+  grandTotalPaise: number;
+  subtotalInr: number;
+  gstInr: number;
+  deliveryFeeInr: number;
+  grandTotalInr: number;
+  highValueThresholdInr: number;
+  requiresHighValueConfirm: boolean;
+  etaMinutes: number;
+  hasConflicts: boolean;
+  formatted: {
+    subtotal: string;
+    gst: string;
+    deliveryFee: string;
+    grandTotal: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+

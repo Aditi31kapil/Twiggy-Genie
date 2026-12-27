@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { adminAuth, isFirebaseAdminConfigured } from '../lib/firebase-admin.ts';
 import { getOrCreateFirebaseUser, type UserRecord } from '../domain/auth-tokens.ts';
 
 export interface AuthRequest extends Request {
@@ -13,6 +13,13 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction
 ): Promise<void> => {
+  if (!isFirebaseAdminConfigured || !adminAuth) {
+    res.status(503).json({
+      error: 'Firebase Auth is not configured yet. Set FIREBASE_PROJECT_ID (or VITE_FIREBASE_PROJECT_ID) in your server environment.',
+    });
+    return;
+  }
+
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Unauthorized: Missing bearer token' });

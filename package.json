@@ -9,7 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "seed": "tsx src/db/seed.ts",
-    "test": "tsx --test tests/commerce.test.ts",
+    "test": "tsx --test tests/commerce.test.ts tests/integration.test.ts",
     "eval": "tsx scripts/eval.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
